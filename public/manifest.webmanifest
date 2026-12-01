@@ -1,0 +1,31 @@
+{
+  "id": "/",
+  "name": "Pearl Pulse — Theo Dõi Đào Coin Pearl & Thuê AI",
+  "short_name": "Pearl Pulse",
+  "description": "Theo dõi lợi nhuận đào Pearl trực tiếp từ Peryn, giá Gate.io theo thời gian thực, GitHub team Pearl và so sánh cho thuê AI 4x RTX 5070 Ti.",
+  "theme_color": "#09111E",
+  "background_color": "#09111E",
+  "display": "standalone",
+  "start_url": "/",
+  "scope": "/",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

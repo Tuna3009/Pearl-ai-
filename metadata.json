@@ -1,0 +1,8 @@
+{
+  "name": "Pearl Pulse",
+  "description": "AI Agent theo dõi liên tục dự án coin Pearl (PRL): cập nhật GitHub miner/node, biến động giá PRL theo thời gian thực và tổng hợp tin tức từ X.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
