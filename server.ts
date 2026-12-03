@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -7,7 +7,14 @@ import {
   analyzeFp8HardforkWithGemini,
   chatWithPearlAgent,
   generateMinerBriefing,
+  getGeminiPublicConfig,
+  hasServerGeminiKey,
+  streamChatWithPearlAgent,
 } from './server/gemini.ts';
+
+// Load .env.local first (local developer overrides, matching README.md), then .env
+dotenv.config({ path: '.env.local' });
+dotenv.config();
 import { fetchGithubFeed, fetchPearlResearchLabsDeepDigest } from './server/githubService.ts';
 import {
   fetchGateLiveTick,
@@ -55,9 +62,13 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
-      hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      hasGeminiKey: hasServerGeminiKey(),
       timestamp: new Date().toISOString(),
     });
+  });
+
+  app.get('/api/agent/config', (_req, res) => {
+    res.json(getGeminiPublicConfig());
   });
 
   // Fast single-round-trip bootstrap for primary above-the-fold dashboard feeds
@@ -161,8 +172,14 @@ async function startServer() {
         typeof req.query.mainnetHeight === 'string' ? Number(req.query.mainnetHeight) : null;
       const mainnetHeight =
         heightParam && Number.isFinite(heightParam) && heightParam > 0 ? heightParam : null;
+      const customApiKey = req.header('x-gemini-api-key') || undefined;
       const digest = await fetchPearlResearchLabsDeepDigest();
-      const forecast = await analyzeFp8HardforkWithGemini(digest, mainnetHeight, force);
+      const forecast = await analyzeFp8HardforkWithGemini(
+        digest,
+        mainnetHeight,
+        force,
+        customApiKey
+      );
       res.json(forecast);
     } catch (err) {
       console.error('[fp8-forecast] Failed:', err);
@@ -256,13 +273,15 @@ async function startServer() {
         fp8?: Fp8ForkForecast | null;
         force?: boolean;
       };
+      const customApiKey = req.header('x-gemini-api-key') || undefined;
       const briefing = await generateMinerBriefing(
         body.github ?? null,
         body.price ?? null,
         body.news ?? null,
         Boolean(body.force),
         body.peryn ?? null,
-        body.fp8 ?? null
+        body.fp8 ?? null,
+        customApiKey
       );
       res.json(briefing);
     } catch (err) {
@@ -272,13 +291,84 @@ async function startServer() {
     }
   });
 
-  // Interactive AI Agent Chat grounded on live GitHub + CoinGecko + X scan data
+  // Streaming AI Agent Chat (SSE) grounded on live Peryn + Gate.io + GitHub + Rental + X data
+  app.post('/api/agent/chat/stream', async (req, res) => {
+    const body = (req.body || {}) as {
+      message?: unknown;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      contextSummary?: unknown;
+      model?: unknown;
+    };
+
+    if (typeof body.message !== 'string' || !body.message.trim()) {
+      res.status(400).json({ error: 'Vui lòng nhập câu hỏi cho AI Agent.' });
+      return;
+    }
+
+    const history = Array.isArray(body.history) ? body.history : [];
+    const contextSummary =
+      typeof body.contextSummary === 'string' ? body.contextSummary : '';
+    const model = typeof body.model === 'string' ? body.model : undefined;
+    const customApiKey = req.header('x-gemini-api-key') || undefined;
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const writeEvent = (event: string, payload: unknown) => {
+      if (res.writableEnded || abortController.signal.aborted) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const result = await streamChatWithPearlAgent(
+        body.message.trim(),
+        history,
+        contextSummary,
+        {
+          apiKey: customApiKey,
+          model,
+          signal: abortController.signal,
+          onChunk: (delta) => writeEvent('chunk', { text: delta }),
+        }
+      );
+
+      if (!abortController.signal.aborted && !res.writableEnded) {
+        writeEvent('done', {
+          modelUsed: result.modelUsed,
+          sources: result.sources,
+          aborted: result.aborted,
+        });
+      }
+    } catch (err) {
+      console.error('[agent-chat-stream] Failed:', err);
+      writeEvent('error', {
+        error: formatApiErrorVi(err, 'AI Agent gặp sự cố khi xử lý câu hỏi.'),
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Non-streaming AI Agent Chat endpoint (compatibility fallback)
   app.post('/api/agent/chat', async (req, res) => {
     try {
       const body = (req.body || {}) as {
         message?: unknown;
         history?: Array<{ role: 'user' | 'assistant'; content: string }>;
         contextSummary?: unknown;
+        model?: unknown;
       };
 
       if (typeof body.message !== 'string' || !body.message.trim()) {
@@ -289,8 +379,13 @@ async function startServer() {
       const history = Array.isArray(body.history) ? body.history : [];
       const contextSummary =
         typeof body.contextSummary === 'string' ? body.contextSummary : '';
+      const model = typeof body.model === 'string' ? body.model : undefined;
+      const customApiKey = req.header('x-gemini-api-key') || undefined;
 
-      const result = await chatWithPearlAgent(body.message.trim(), history, contextSummary);
+      const result = await chatWithPearlAgent(body.message.trim(), history, contextSummary, {
+        apiKey: customApiKey,
+        model,
+      });
       res.json(result);
     } catch (err) {
       console.error('[agent-chat] Failed:', err);
@@ -421,10 +516,10 @@ async function startServer() {
     }, 1500).unref();
   });
 
-  // Match Cloud Run / Nginx reverse-proxy keep-alive window to prevent random 502 Bad Gateway races
+  // Match Cloud Run / Render / Nginx keep-alive window & allow long SSE AI chat streams
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  server.requestTimeout = 30_000;
+  server.requestTimeout = 120_000;
 
   const gracefulShutdown = (signal: string) => {
     console.log(`[PearlPulse] Received ${signal}, draining active connections...`);
