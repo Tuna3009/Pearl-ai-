@@ -310,18 +310,53 @@ export function parseGoogleNewsRss(xml: string, defaultIsX = false): RawRssItem[
 export function formatApiErrorVi(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err || '');
   if (!raw) return fallback;
-  const upper = raw.toUpperCase();
-  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('"CODE":429') || upper.includes('429')) {
-    return 'AI Agent tạm chạm giới hạn lượt gọi API. Vui lòng thử lại sau ít phút hoặc đổi Model / API Key trong mục "Cài đặt AI".';
+
+  // Unwrap structured JSON errors from @google/genai so real reasons are never hidden
+  let extractedMessage = raw;
+  let extractedStatus = '';
+  let extractedCode = '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') && trimmed.includes('"error"')) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: unknown; status?: unknown; code?: unknown };
+      };
+      if (parsed?.error) {
+        if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
+          extractedMessage = parsed.error.message.trim();
+        }
+        if (typeof parsed.error.status === 'string') {
+          extractedStatus = parsed.error.status;
+        }
+        if (typeof parsed.error.code === 'number' || typeof parsed.error.code === 'string') {
+          extractedCode = String(parsed.error.code);
+        }
+      }
+    } catch {
+      // Keep raw string if malformed JSON
+    }
   }
+
+  const combined = `${extractedCode} ${extractedStatus} ${extractedMessage} ${raw}`;
+  const upper = combined.toUpperCase();
+
   if (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID') || upper.includes('INVALID API KEY')) {
     return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã bắt đầu bằng AIza... (không dấu ngoặc kép/khoảng trắng) trong "Cài đặt AI", file .env.local hoặc Render Environment.';
   }
-  if (upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
-    return 'Khóa Gemini API chưa được cấp quyền hoặc bị hạn chế với model này. Hãy thử đổi Model trong "Cài đặt AI" hoặc tạo khóa mới tại aistudio.google.com/apikey.';
+  if (upper.includes('LOCATION IS NOT SUPPORTED') || upper.includes('USER LOCATION')) {
+    return `Máy chủ hiện ở khu vực chưa được Gemini API hỗ trợ (${extractedMessage.slice(0, 140)}).`;
   }
-  if (upper.includes('UNAVAILABLE') || upper.includes('OVERLOADED') || upper.includes('"CODE":503')) {
-    return 'Máy chủ AI Gemini đang quá tải tạm thời. Hệ thống sẽ tự động thử lại ở chu kỳ tiếp theo.';
+  if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('"CODE":429') || upper.includes(' 429 ') || extractedCode === '429' || upper.includes('QUOTA')) {
+    return 'AI Agent tạm chạm giới hạn lượt gọi API (429/Quota). Vui lòng đợi 1 phút, chuyển sang model nhẹ hơn (Gemini 2.5 Flash-Lite) hoặc kiểm tra hạn mức tại aistudio.google.com.';
+  }
+  if (upper.includes('PERMISSION_DENIED') || upper.includes('403') || extractedCode === '403') {
+    return `Khóa Gemini API bị từ chối quyền truy cập (403). Hãy kiểm tra lại quyền API key hoặc đổi Model trong "Cài đặt AI". (${extractedMessage.slice(0, 120)})`;
+  }
+  if (upper.includes('UNAVAILABLE') || upper.includes('OVERLOADED') || upper.includes('"CODE":503') || extractedCode === '503') {
+    return 'Máy chủ AI Gemini đang quá tải tạm thời (503). Vui lòng thử gửi lại sau vài giây hoặc đổi sang model khác trong "Cài đặt AI".';
+  }
+  if (upper.includes('NOT_FOUND') || extractedCode === '404') {
+    return `Model Gemini đang chọn không khả dụng cho khóa API này (404). Hãy mở "Cài đặt AI" → bấm "Kiểm tra khóa & tải Model" để chọn model được hỗ trợ.`;
   }
   if (
     upper.includes('EXPECTED PATTERN') ||
@@ -331,10 +366,10 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
   ) {
     return fallback;
   }
-  if (raw.trim().startsWith('{') && raw.includes('"error"')) {
+  if (extractedMessage.trim().startsWith('{') && extractedMessage.includes('"error"')) {
     return fallback;
   }
-  return raw.slice(0, 220);
+  return extractedMessage.slice(0, 240);
 }
 
 export const DEFAULT_PERYN_ADDRESS =
