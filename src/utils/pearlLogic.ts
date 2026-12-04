@@ -341,7 +341,7 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
   const upper = combined.toUpperCase();
 
   if (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID') || upper.includes('INVALID API KEY')) {
-    return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã bắt đầu bằng AIza... (không dấu ngoặc kép/khoảng trắng) trong "Cài đặt AI", file .env.local hoặc Render Environment.';
+    return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã AIza... (AI Studio) hoặc AQ.... (Vertex AI Express) — không dấu ngoặc kép/khoảng trắng — trong "Cài đặt AI", .env.local hoặc Render Environment.';
   }
   if (upper.includes('LOCATION IS NOT SUPPORTED') || upper.includes('USER LOCATION')) {
     return `Máy chủ hiện ở khu vực chưa được Gemini API hỗ trợ (${extractedMessage.slice(0, 140)}).`;
