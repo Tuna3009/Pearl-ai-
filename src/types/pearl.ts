@@ -179,6 +179,19 @@ export interface ChatMessage {
   timestamp: string;
   sources?: GroundingSource[];
   isError?: boolean;
+  modelUsed?: string;
+}
+
+export interface AgentModelOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface AgentConfigStatus {
+  hasServerKey: boolean;
+  defaultModel: string;
+  models: AgentModelOption[];
 }
 
 export interface MiningRigConfig {
