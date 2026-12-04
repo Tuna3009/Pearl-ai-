@@ -637,7 +637,7 @@ export function AgentChatSection({
                     placeholder={
                       agentConfig.hasServerKey
                         ? 'Để trống để dùng khóa máy chủ (.env / Render)'
-                        : 'Dán mã AIza... của bạn vào đây'
+                        : 'Dán mã AIza... hoặc AQ.... của bạn vào đây'
                     }
                     autoComplete="off"
                     spellCheck={false}
