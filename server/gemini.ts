@@ -62,9 +62,9 @@ const DEFAULT_PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-fl
 const FALLBACK_MODEL_CHAIN = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
+  'gemini-flash-latest',
   'gemini-2.0-flash',
   'gemini-2.5-pro',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 const DEFAULT_CHAT_SOURCES: GroundingSource[] = [
@@ -152,9 +152,106 @@ function buildModelConfig(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
+interface RawGeminiModelEntry {
+  name?: string;
+  supportedGenerationMethods?: string[];
+}
+
+export async function discoverAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`,
+      { signal: controller.signal }
+    );
+    const bodyText = await res.text();
+    if (!res.ok) {
+      throw new Error(bodyText || `HTTP ${res.status}`);
+    }
+    const parsed = JSON.parse(bodyText) as { models?: RawGeminiModelEntry[] };
+    const rawModels = Array.isArray(parsed.models) ? parsed.models : [];
+
+    const chatIds: string[] = [];
+    for (const m of rawModels) {
+      const methods = Array.isArray(m.supportedGenerationMethods)
+        ? m.supportedGenerationMethods
+        : [];
+      if (!methods.includes('generateContent')) continue;
+      const id = typeof m.name === 'string' ? m.name.replace(/^models\//, '').trim() : '';
+      if (!id) continue;
+      const lower = id.toLowerCase();
+      if (!lower.startsWith('gemini-')) continue;
+      if (
+        lower.includes('embedding') ||
+        lower.includes('imagen') ||
+        lower.includes('veo') ||
+        lower.includes('tts') ||
+        lower.includes('audio') ||
+        lower.includes('robotics') ||
+        lower.includes('computer-use') ||
+        lower.includes('image-generation') ||
+        lower.includes('-image') ||
+        lower.includes('live-')
+      ) {
+        continue;
+      }
+      if (!chatIds.includes(id)) {
+        chatIds.push(id);
+      }
+    }
+
+    const score = (id: string): number => {
+      const l = id.toLowerCase();
+      if (l === 'gemini-2.5-flash') return 100;
+      if (l === 'gemini-flash-latest') return 95;
+      if (l === 'gemini-2.5-flash-lite') return 90;
+      if (l.startsWith('gemini-3') && l.includes('flash')) return 88;
+      if (l.startsWith('gemini-2.5-flash')) return 85;
+      if (l === 'gemini-2.5-pro') return 80;
+      if (l === 'gemini-2.0-flash') return 75;
+      if (l.includes('flash')) return 60;
+      if (l.includes('pro')) return 50;
+      return 30;
+    };
+
+    return chatIds.sort((a, b) => score(b) - score(a));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function testGeminiApiKey(overrideApiKey?: string): Promise<{
+  ok: true;
+  keySource: 'custom' | 'server';
+  availableModels: string[];
+  recommendedModel: string;
+}> {
+  const customKey = sanitizeGeminiApiKey(overrideApiKey);
+  const serverKey = sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
+  const apiKey = customKey || serverKey;
+  if (!apiKey) {
+    throw new Error(
+      'Chưa có GEMINI_API_KEY hợp lệ. Hãy dán mã bắt đầu bằng AIza... vào ô API Key cá nhân rồi bấm Lưu.'
+    );
+  }
+  const availableModels = await discoverAvailableGeminiModels(apiKey);
+  if (availableModels.length === 0) {
+    throw new Error(
+      'Khóa API hợp lệ nhưng không tìm thấy model Gemini hỗ trợ chat nào khả dụng cho dự án này.'
+    );
+  }
+  return {
+    ok: true,
+    keySource: customKey ? 'custom' : 'server',
+    availableModels,
+    recommendedModel: availableModels[0],
+  };
+}
+
 async function getGeminiContext(
   overrideApiKey?: string
-): Promise<{ ai: GoogleGenAI; sdk: GenAiModule }> {
+): Promise<{ ai: GoogleGenAI; sdk: GenAiModule; apiKey: string }> {
   const customKey = sanitizeGeminiApiKey(overrideApiKey);
   const serverKey = sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
   const apiKey = customKey || serverKey;
@@ -174,6 +271,7 @@ async function getGeminiContext(
     return {
       ai: new cachedSdkModule.GoogleGenAI({ apiKey: customKey }),
       sdk: cachedSdkModule,
+      apiKey: customKey,
     };
   }
 
@@ -182,7 +280,7 @@ async function getGeminiContext(
     cachedServerClient = new cachedSdkModule.GoogleGenAI({ apiKey: serverKey });
   }
 
-  return { ai: cachedServerClient, sdk: cachedSdkModule };
+  return { ai: cachedServerClient, sdk: cachedSdkModule, apiKey: serverKey };
 }
 
 function isRetryableGeminiError(err: unknown): boolean {
@@ -211,13 +309,30 @@ function isInvalidApiKeyError(err: unknown): boolean {
   );
 }
 
+function isNonFallbackFatalError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const upper = msg.toUpperCase();
+  return (
+    isInvalidApiKeyError(err) ||
+    upper.includes('LOCATION IS NOT SUPPORTED') ||
+    upper.includes('USER LOCATION')
+  );
+}
+
+function isNotFoundModelError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const upper = msg.toUpperCase();
+  return upper.includes('404') || upper.includes('NOT_FOUND');
+}
+
 function shouldTryFallbackModel(err: unknown): boolean {
-  if (isInvalidApiKeyError(err)) return false;
+  if (isNonFallbackFatalError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err || '');
   const upper = msg.toUpperCase();
   return (
     upper.includes('429') ||
     upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA') ||
     upper.includes('503') ||
     upper.includes('UNAVAILABLE') ||
     upper.includes('OVERLOADED') ||
@@ -227,7 +342,8 @@ function shouldTryFallbackModel(err: unknown): boolean {
     upper.includes('PERMISSION_DENIED') ||
     upper.includes('INVALID_ARGUMENT') ||
     upper.includes('UNSUPPORTED') ||
-    upper.includes('NOT SUPPORTED')
+    upper.includes('NOT SUPPORTED') ||
+    upper.includes('400')
   );
 }
 
@@ -240,41 +356,70 @@ async function generateContentWithFallback(
     requestedModel?: string | null;
     preferLowThinking?: boolean;
     maxAttemptsPerPrimary?: number;
+    apiKey?: string;
   }
 ): Promise<{ response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>; modelUsed: string }> {
   const candidates = resolveCandidateModels(params.requestedModel);
+  const tried = new Set<string>();
   const primaryAttempts = params.maxAttemptsPerPrimary ?? 2;
   let lastErr: unknown;
+  let preferredErr: unknown;
 
-  for (let idx = 0; idx < candidates.length; idx++) {
-    const model = candidates[idx];
-    const attempts = idx === 0 ? primaryAttempts : 1;
-    const modelConfig = buildModelConfig(model, params.config, sdk, params.preferLowThinking);
+  const tryList = async (models: string[], isPrimaryBatch: boolean) => {
+    for (let idx = 0; idx < models.length; idx++) {
+      const model = models[idx];
+      if (tried.has(model)) continue;
+      tried.add(model);
 
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: params.contents,
-          config: modelConfig,
-        });
-        return { response, modelUsed: model };
-      } catch (err) {
-        lastErr = err;
-        if (attempt < attempts && isRetryableGeminiError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, attempt * 900));
-          continue;
+      const attempts = isPrimaryBatch && idx === 0 ? primaryAttempts : 1;
+      const modelConfig = buildModelConfig(model, params.config, sdk, params.preferLowThinking);
+
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+          const response = await ai.models.generateContent({
+            model,
+            contents: params.contents,
+            config: modelConfig,
+          });
+          return { response, modelUsed: model };
+        } catch (err) {
+          lastErr = err;
+          if (!preferredErr && !isNotFoundModelError(err)) {
+            preferredErr = err;
+          }
+          if (attempt < attempts && isRetryableGeminiError(err)) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 900));
+            continue;
+          }
+          break;
         }
-        break;
+      }
+
+      if (isNonFallbackFatalError(lastErr) || !shouldTryFallbackModel(lastErr)) {
+        return null;
       }
     }
+    return null;
+  };
 
-    if (isInvalidApiKeyError(lastErr) || !shouldTryFallbackModel(lastErr)) {
-      break;
+  const firstPass = await tryList(candidates, true);
+  if (firstPass) return firstPass;
+
+  // Dynamic fallback: query Google's live /v1beta/models list for this exact API key
+  if (params.apiKey && !isNonFallbackFatalError(lastErr) && shouldTryFallbackModel(lastErr)) {
+    try {
+      const discovered = await discoverAvailableGeminiModels(params.apiKey);
+      const freshModels = discovered.filter((m) => !tried.has(m)).slice(0, 4);
+      if (freshModels.length > 0) {
+        const secondPass = await tryList(freshModels, false);
+        if (secondPass) return secondPass;
+      }
+    } catch {
+      // Ignore discovery error and surface original generation error
     }
   }
 
-  throw lastErr;
+  throw preferredErr || lastErr;
 }
 
 function parseJsonBlock<T>(rawText: string | undefined): T | null {
@@ -828,7 +973,7 @@ export async function chatWithPearlAgent(
   liveContextSummary: string,
   options: { apiKey?: string; model?: string } = {}
 ): Promise<{ reply: string; modelUsed: string; sources: GroundingSource[] }> {
-  const { ai, sdk } = await getGeminiContext(options.apiKey);
+  const { ai, sdk, apiKey } = await getGeminiContext(options.apiKey);
   const { contents, systemInstruction } = buildChatPayload(
     userMessage,
     history,
@@ -839,6 +984,7 @@ export async function chatWithPearlAgent(
     contents,
     requestedModel: options.model,
     preferLowThinking: true,
+    apiKey,
     config: { systemInstruction },
   });
 
@@ -862,32 +1008,71 @@ export async function streamChatWithPearlAgent(
     onChunk: (delta: string) => void;
   }
 ): Promise<{ reply: string; modelUsed: string; sources: GroundingSource[]; aborted: boolean }> {
-  const { ai, sdk } = await getGeminiContext(options.apiKey);
+  const { ai, sdk, apiKey } = await getGeminiContext(options.apiKey);
   const { contents, systemInstruction } = buildChatPayload(
     userMessage,
     history,
     liveContextSummary
   );
   const candidates = resolveCandidateModels(options.model);
+  const tried = new Set<string>();
   let lastErr: unknown;
+  let preferredErr: unknown;
 
-  for (const model of candidates) {
-    if (options.signal?.aborted) {
-      return { reply: '', modelUsed: model, sources: DEFAULT_CHAT_SOURCES, aborted: true };
-    }
+  const tryStreamModels = async (models: string[]) => {
+    for (const model of models) {
+      if (tried.has(model)) continue;
+      tried.add(model);
 
-    let emittedAny = false;
-    let fullText = '';
-    const modelConfig = buildModelConfig(model, { systemInstruction }, sdk, true);
+      if (options.signal?.aborted) {
+        return { reply: '', modelUsed: model, sources: DEFAULT_CHAT_SOURCES, aborted: true };
+      }
 
-    try {
-      const stream = await ai.models.generateContentStream({
-        model,
-        contents,
-        config: modelConfig,
-      });
+      let emittedAny = false;
+      let fullText = '';
+      const modelConfig = buildModelConfig(model, { systemInstruction }, sdk, true);
 
-      for await (const chunk of stream) {
+      try {
+        const stream = await ai.models.generateContentStream({
+          model,
+          contents,
+          config: modelConfig,
+        });
+
+        for await (const chunk of stream) {
+          if (options.signal?.aborted) {
+            return {
+              reply: fullText.trim(),
+              modelUsed: model,
+              sources: DEFAULT_CHAT_SOURCES,
+              aborted: true,
+            };
+          }
+          const delta = chunk.text || '';
+          if (delta) {
+            emittedAny = true;
+            fullText += delta;
+            options.onChunk(delta);
+          }
+        }
+
+        if (fullText.trim()) {
+          return {
+            reply: fullText.trim(),
+            modelUsed: model,
+            sources: DEFAULT_CHAT_SOURCES,
+            aborted: false,
+          };
+        }
+        lastErr = new Error('Model không trả về nội dung.');
+      } catch (err) {
+        lastErr = err;
+        if (!preferredErr && !isNotFoundModelError(err)) {
+          preferredErr = err;
+        }
+        const errPreview = err instanceof Error ? err.message.slice(0, 180) : String(err);
+        console.warn(`[agent-chat-stream] model "${model}" failed:`, errPreview);
+
         if (options.signal?.aborted) {
           return {
             reply: fullText.trim(),
@@ -896,43 +1081,36 @@ export async function streamChatWithPearlAgent(
             aborted: true,
           };
         }
-        const delta = chunk.text || '';
-        if (delta) {
-          emittedAny = true;
-          fullText += delta;
-          options.onChunk(delta);
+        if (emittedAny) {
+          throw err;
+        }
+        if (isNonFallbackFatalError(err) || !shouldTryFallbackModel(err)) {
+          return null;
         }
       }
+    }
+    return null;
+  };
 
-      if (fullText.trim()) {
-        return {
-          reply: fullText.trim(),
-          modelUsed: model,
-          sources: DEFAULT_CHAT_SOURCES,
-          aborted: false,
-        };
+  const firstPass = await tryStreamModels(candidates);
+  if (firstPass) return firstPass;
+
+  // Dynamic model discovery fallback: ask Google directly which models this API key supports
+  if (!isNonFallbackFatalError(lastErr) && shouldTryFallbackModel(lastErr)) {
+    try {
+      const discovered = await discoverAvailableGeminiModels(apiKey);
+      const freshModels = discovered.filter((m) => !tried.has(m)).slice(0, 4);
+      if (freshModels.length > 0) {
+        const secondPass = await tryStreamModels(freshModels);
+        if (secondPass) return secondPass;
       }
-      // Empty stream — try next fallback if available
-      lastErr = new Error('Model không trả về nội dung.');
-    } catch (err) {
-      lastErr = err;
-      if (options.signal?.aborted) {
-        return {
-          reply: fullText.trim(),
-          modelUsed: model,
-          sources: DEFAULT_CHAT_SOURCES,
-          aborted: true,
-        };
-      }
-      // If partial text already streamed to the user, don't restart mid-sentence with another model
-      if (emittedAny) {
-        throw err;
-      }
-      if (isInvalidApiKeyError(err) || !shouldTryFallbackModel(err)) {
-        break;
-      }
+    } catch (discErr) {
+      console.warn(
+        '[agent-chat-stream] model discovery failed:',
+        discErr instanceof Error ? discErr.message.slice(0, 160) : String(discErr)
+      );
     }
   }
 
-  throw lastErr;
+  throw preferredErr || lastErr;
 }
