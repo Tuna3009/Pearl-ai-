@@ -84,7 +84,7 @@ let cachedServerApiKey = '';
 
 export function sanitizeGeminiApiKey(raw: string | undefined | null): string {
   if (!raw) return '';
-  let cleaned = raw.trim();
+  let cleaned = raw.replace(/[\r\n]+/g, '').trim();
   if (/^GEMINI_API_KEY\s*=/i.test(cleaned)) {
     cleaned = cleaned.replace(/^GEMINI_API_KEY\s*=/i, '').trim();
   }
@@ -161,9 +161,13 @@ export async function discoverAvailableGeminiModels(apiKey: string): Promise<str
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
+    // Use x-goog-api-key header so both legacy AIza... and 2026 Google AI Studio AQ.... keys work natively
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`,
-      { signal: controller.signal }
+      'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+      {
+        headers: { 'x-goog-api-key': apiKey },
+        signal: controller.signal,
+      }
     );
     const bodyText = await res.text();
     if (!res.ok) {
@@ -221,7 +225,7 @@ export async function discoverAvailableGeminiModels(apiKey: string): Promise<str
   }
 }
 
-export function isVertexExpressApiKey(apiKey: string): boolean {
+export function isAqAuthKey(apiKey: string): boolean {
   return apiKey.startsWith('AQ.');
 }
 
@@ -244,49 +248,57 @@ export async function testGeminiApiKey(overrideApiKey?: string): Promise<{
   const apiKey = customKey || serverKey;
   if (!apiKey) {
     throw new Error(
-      'Chưa có GEMINI_API_KEY hợp lệ. Hãy dán mã AIza... (Google AI Studio) hoặc AQ.... (Vertex AI Express) vào ô API Key cá nhân rồi bấm Lưu.'
+      'Chưa có GEMINI_API_KEY hợp lệ. Hãy dán mã AIza... hoặc AQ.... từ Google AI Studio vào ô API Key cá nhân rồi bấm Lưu.'
     );
   }
 
-  // Vertex AI Express Mode keys (AQ.*) use vertexai: true instead of generativelanguage.googleapis.com/v1beta/models
-  if (isVertexExpressApiKey(apiKey)) {
-    const { ai, sdk } = await getGeminiContext(apiKey);
-    const { modelUsed } = await generateContentWithFallback(ai, sdk, {
-      contents: 'Reply with OK',
-      requestedModel: 'gemini-2.5-flash',
-      preferLowThinking: false,
-      maxAttemptsPerPrimary: 1,
-      apiKey,
-    });
-    const ordered = [modelUsed, ...VERTEX_EXPRESS_MODELS.filter((m) => m !== modelUsed)];
-    return {
-      ok: true,
-      keySource: customKey ? 'custom' : 'server',
-      keyMode: 'vertex-express',
-      availableModels: ordered,
-      recommendedModel: modelUsed,
-    };
+  // First try standard Gemini Developer API (works for both AIza... and 2026 Google AI Studio AQ.... keys)
+  try {
+    const availableModels = await discoverAvailableGeminiModels(apiKey);
+    if (availableModels.length > 0) {
+      return {
+        ok: true,
+        keySource: customKey ? 'custom' : 'server',
+        keyMode: 'ai-studio',
+        availableModels,
+        recommendedModel: availableModels[0],
+      };
+    }
+  } catch (devApiErr) {
+    // Only if this is an AQ.* key AND the Developer API rejected it, try Vertex AI Express Mode
+    if (!isAqAuthKey(apiKey)) {
+      throw devApiErr;
+    }
+    try {
+      const { sdk } = await getGeminiContext(apiKey);
+      const vertexAi = new sdk.GoogleGenAI({ vertexai: true, apiKey });
+      const { modelUsed } = await generateContentWithFallback(vertexAi, sdk, {
+        contents: 'Reply with OK',
+        requestedModel: 'gemini-2.5-flash',
+        preferLowThinking: false,
+        maxAttemptsPerPrimary: 1,
+      });
+      const ordered = [modelUsed, ...VERTEX_EXPRESS_MODELS.filter((m) => m !== modelUsed)];
+      return {
+        ok: true,
+        keySource: customKey ? 'custom' : 'server',
+        keyMode: 'vertex-express',
+        availableModels: ordered,
+        recommendedModel: modelUsed,
+      };
+    } catch {
+      throw devApiErr;
+    }
   }
 
-  const availableModels = await discoverAvailableGeminiModels(apiKey);
-  if (availableModels.length === 0) {
-    throw new Error(
-      'Khóa API hợp lệ nhưng không tìm thấy model Gemini hỗ trợ chat nào khả dụng cho dự án này.'
-    );
-  }
-  return {
-    ok: true,
-    keySource: customKey ? 'custom' : 'server',
-    keyMode: 'ai-studio',
-    availableModels,
-    recommendedModel: availableModels[0],
-  };
+  throw new Error(
+    'Khóa API hợp lệ nhưng không tìm thấy model Gemini hỗ trợ chat nào khả dụng cho dự án này.'
+  );
 }
 
 function createGenAiClient(sdk: GenAiModule, apiKey: string): GoogleGenAI {
-  if (isVertexExpressApiKey(apiKey)) {
-    return new sdk.GoogleGenAI({ vertexai: true, apiKey });
-  }
+  // Always use standard Gemini Developer API (generativelanguage.googleapis.com) by default:
+  // both legacy AIza... keys and 2026 Google AI Studio AQ.... auth keys use this endpoint.
   return new sdk.GoogleGenAI({ apiKey });
 }
 
@@ -446,13 +458,8 @@ async function generateContentWithFallback(
   const firstPass = await tryList(candidates, true);
   if (firstPass) return firstPass;
 
-  // Dynamic fallback: query Google's live /v1beta/models list for standard AI Studio keys
-  if (
-    params.apiKey &&
-    !isVertexExpressApiKey(params.apiKey) &&
-    !isNonFallbackFatalError(lastErr) &&
-    shouldTryFallbackModel(lastErr)
-  ) {
+  // Dynamic fallback: query Google's live /v1beta/models list for this exact API key
+  if (params.apiKey && !isNonFallbackFatalError(lastErr) && shouldTryFallbackModel(lastErr)) {
     try {
       const discovered = await discoverAvailableGeminiModels(params.apiKey);
       const freshModels = discovered.filter((m) => !tried.has(m)).slice(0, 4);
@@ -462,6 +469,27 @@ async function generateContentWithFallback(
       }
     } catch {
       // Ignore discovery error and surface original generation error
+    }
+  }
+
+  // Secondary fallback for Vertex AI Express Mode AQ.* keys if Gemini Developer API rejects the key
+  if (params.apiKey && isAqAuthKey(params.apiKey)) {
+    try {
+      const vertexAi = new sdk.GoogleGenAI({ vertexai: true, apiKey: params.apiKey });
+      for (const vModel of VERTEX_EXPRESS_MODELS) {
+        try {
+          const response = await vertexAi.models.generateContent({
+            model: vModel,
+            contents: params.contents,
+            config: buildModelConfig(vModel, params.config, sdk, false),
+          });
+          return { response, modelUsed: vModel };
+        } catch {
+          // Try next Vertex Express model
+        }
+      }
+    } catch {
+      // Preserve primary Gemini Developer API error
     }
   }
 
@@ -1141,12 +1169,8 @@ export async function streamChatWithPearlAgent(
   const firstPass = await tryStreamModels(candidates);
   if (firstPass) return firstPass;
 
-  // Dynamic model discovery fallback for standard AI Studio keys
-  if (
-    !isVertexExpressApiKey(apiKey) &&
-    !isNonFallbackFatalError(lastErr) &&
-    shouldTryFallbackModel(lastErr)
-  ) {
+  // Dynamic model discovery fallback: ask Google directly which models this API key supports
+  if (!isNonFallbackFatalError(lastErr) && shouldTryFallbackModel(lastErr)) {
     try {
       const discovered = await discoverAvailableGeminiModels(apiKey);
       const freshModels = discovered.filter((m) => !tried.has(m)).slice(0, 4);
@@ -1159,6 +1183,52 @@ export async function streamChatWithPearlAgent(
         '[agent-chat-stream] model discovery failed:',
         discErr instanceof Error ? discErr.message.slice(0, 160) : String(discErr)
       );
+    }
+  }
+
+  // Secondary fallback for Vertex AI Express Mode AQ.* keys if Gemini Developer API rejects the key
+  if (isAqAuthKey(apiKey) && !options.signal?.aborted) {
+    try {
+      const vertexAi = new sdk.GoogleGenAI({ vertexai: true, apiKey });
+      for (const vModel of VERTEX_EXPRESS_MODELS) {
+        let emittedAny = false;
+        let fullText = '';
+        try {
+          const stream = await vertexAi.models.generateContentStream({
+            model: vModel,
+            contents,
+            config: { systemInstruction },
+          });
+          for await (const chunk of stream) {
+            if (options.signal?.aborted) {
+              return {
+                reply: fullText.trim(),
+                modelUsed: vModel,
+                sources: DEFAULT_CHAT_SOURCES,
+                aborted: true,
+              };
+            }
+            const delta = chunk.text || '';
+            if (delta) {
+              emittedAny = true;
+              fullText += delta;
+              options.onChunk(delta);
+            }
+          }
+          if (fullText.trim()) {
+            return {
+              reply: fullText.trim(),
+              modelUsed: vModel,
+              sources: DEFAULT_CHAT_SOURCES,
+              aborted: false,
+            };
+          }
+        } catch (vErr) {
+          if (emittedAny) throw vErr;
+        }
+      }
+    } catch {
+      // Preserve primary Gemini Developer API error
     }
   }
 
