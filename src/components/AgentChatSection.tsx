@@ -383,6 +383,12 @@ export function AgentChatSection({
   const [apiKeyDraft, setApiKeyDraft] = useState(customApiKey);
   const [showKey, setShowKey] = useState(false);
   const [keySavedFlash, setKeySavedFlash] = useState(false);
+  const [testingKey, setTestingKey] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    models?: string[];
+  } | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -427,8 +433,54 @@ export function AgentChatSection({
 
   const handleSaveApiKey = () => {
     onChangeCustomApiKey(apiKeyDraft.trim());
+    setTestResult(null);
     setKeySavedFlash(true);
     window.setTimeout(() => setKeySavedFlash(false), 1800);
+  };
+
+  const handleTestKey = async () => {
+    const trimmed = apiKeyDraft.trim();
+    if (trimmed !== customApiKey) {
+      onChangeCustomApiKey(trimmed);
+    }
+    setTestingKey(true);
+    setTestResult(null);
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (trimmed) {
+        headers['x-gemini-api-key'] = trimmed;
+      }
+      const res = await fetch('/api/agent/test-key', { method: 'POST', headers });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        availableModels?: string[];
+        recommendedModel?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setTestResult({
+          ok: false,
+          message: data.error || 'Khóa API chưa kết nối được tới Google Gemini.',
+        });
+      } else {
+        const models = Array.isArray(data.availableModels) ? data.availableModels : [];
+        if (data.recommendedModel) {
+          onChangeSelectedModel(data.recommendedModel);
+        }
+        setTestResult({
+          ok: true,
+          models,
+          message: `Kết nối thành công! Tìm thấy ${models.length} model khả dụng — đã tự chọn ${data.recommendedModel || models[0] || 'gemini-2.5-flash'}.`,
+        });
+      }
+    } catch {
+      setTestResult({
+        ok: false,
+        message: 'Không thể kiểm tra kết nối tới máy chủ lúc này.',
+      });
+    } finally {
+      setTestingKey(false);
+    }
   };
 
   const handleCopyMessage = async (msgId: string, content: string) => {
@@ -542,6 +594,13 @@ export function AgentChatSection({
                     {opt.label}
                   </option>
                 ))}
+                {(testResult?.models || [])
+                  .filter((id) => !agentConfig.models.some((m) => m.id === id))
+                  .map((id) => (
+                    <option key={id} value={id}>
+                      {id} (từ khóa API)
+                    </option>
+                  ))}
               </select>
               {activeModelOption && (
                 <p className="mt-1 text-[11px] text-slate-400">{activeModelOption.description}</p>
@@ -625,13 +684,34 @@ export function AgentChatSection({
                   </button>
                 )}
               </div>
-              <p className="mt-1 text-[11px] text-slate-400">
-                {customApiKey
-                  ? 'Đang ưu tiên dùng khóa cá nhân của bạn.'
-                  : agentConfig.hasServerKey
-                    ? 'Máy chủ đã cấu hình sẵn GEMINI_API_KEY.'
-                    : 'Máy chủ chưa có GEMINI_API_KEY — hãy dán key vào đây hoặc thêm vào .env.local.'}
-              </p>
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] text-slate-400">
+                  {customApiKey
+                    ? 'Đang ưu tiên dùng khóa cá nhân của bạn.'
+                    : agentConfig.hasServerKey
+                      ? 'Máy chủ đã cấu hình sẵn GEMINI_API_KEY.'
+                      : 'Máy chủ chưa có GEMINI_API_KEY — hãy dán key vào đây hoặc thêm vào .env.local.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleTestKey()}
+                  disabled={testingKey}
+                  className="inline-flex items-center gap-1 rounded border border-sky-400/40 bg-sky-500/10 px-2 py-1 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/20 disabled:opacity-50"
+                >
+                  {testingKey ? 'Đang kiểm tra...' : 'Kiểm tra khóa & tải Model'}
+                </button>
+              </div>
+              {testResult && (
+                <p
+                  className={`mt-2 rounded-md border px-2.5 py-1.5 text-[11px] leading-relaxed ${
+                    testResult.ok
+                      ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
+                      : 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                  }`}
+                >
+                  {testResult.message}
+                </p>
+              )}
             </div>
           </div>
         </div>
