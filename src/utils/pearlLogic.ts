@@ -311,19 +311,35 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err || '');
   if (!raw) return fallback;
 
-  // Unwrap structured JSON errors from @google/genai so real reasons are never hidden
-  let extractedMessage = raw;
+  // Prevent double-formatting an error already translated to Vietnamese by the backend
+  const trimmedRaw = raw.trim();
+  if (
+    trimmedRaw.startsWith('Khóa GEMINI_API_KEY') ||
+    trimmedRaw.startsWith('Khóa Gemini API') ||
+    trimmedRaw.startsWith('AI Agent tạm') ||
+    trimmedRaw.startsWith('Máy chủ AI Gemini') ||
+    trimmedRaw.startsWith('Máy chủ hiện ở khu vực') ||
+    trimmedRaw.startsWith('Model Gemini đang chọn') ||
+    trimmedRaw.startsWith('Chưa có GEMINI_API_KEY')
+  ) {
+    return trimmedRaw;
+  }
+
+  // Unwrap structured JSON errors (single object, array, or prefixed text + JSON) from @google/genai
+  let extractedMessage = trimmedRaw;
   let extractedStatus = '';
   let extractedCode = '';
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('{') && trimmed.includes('"error"')) {
+  const firstBrace = trimmedRaw.indexOf('{');
+  const lastBrace = trimmedRaw.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace && trimmedRaw.includes('"error"')) {
+    const jsonSlice = trimmedRaw.slice(firstBrace, lastBrace + 1);
     try {
-      const parsed = JSON.parse(trimmed) as {
+      const parsed = JSON.parse(jsonSlice) as {
         error?: { message?: unknown; status?: unknown; code?: unknown };
       };
       if (parsed?.error) {
         if (typeof parsed.error.message === 'string' && parsed.error.message.trim()) {
-          extractedMessage = parsed.error.message.trim();
+          extractedMessage = parsed.error.message.replace(/\s+/g, ' ').trim();
         }
         if (typeof parsed.error.status === 'string') {
           extractedStatus = parsed.error.status;
@@ -333,15 +349,22 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
         }
       }
     } catch {
-      // Keep raw string if malformed JSON
+      const msgMatch = jsonSlice.match(/"message"\s*:\s*"([^"]{3,300})"/);
+      if (msgMatch) {
+        extractedMessage = msgMatch[1].replace(/\\n/g, ' ').trim();
+      }
+      const statusMatch = jsonSlice.match(/"status"\s*:\s*"([A-Z_]+)"/);
+      if (statusMatch) extractedStatus = statusMatch[1];
+      const codeMatch = jsonSlice.match(/"code"\s*:\s*(\d{3})/);
+      if (codeMatch) extractedCode = codeMatch[1];
     }
   }
 
-  const combined = `${extractedCode} ${extractedStatus} ${extractedMessage} ${raw}`;
+  const combined = `${extractedCode} ${extractedStatus} ${extractedMessage} ${trimmedRaw}`;
   const upper = combined.toUpperCase();
 
   if (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID') || upper.includes('INVALID API KEY')) {
-    return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã AIza... (AI Studio) hoặc AQ.... (Vertex AI Express) — không dấu ngoặc kép/khoảng trắng — trong "Cài đặt AI", .env.local hoặc Render Environment.';
+    return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã AIza... hoặc AQ.... (không dấu ngoặc kép/khoảng trắng) trong "Cài đặt AI", .env.local hoặc Render Environment.';
   }
   if (upper.includes('LOCATION IS NOT SUPPORTED') || upper.includes('USER LOCATION')) {
     return `Máy chủ hiện ở khu vực chưa được Gemini API hỗ trợ (${extractedMessage.slice(0, 140)}).`;
@@ -350,7 +373,8 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
     return 'AI Agent tạm chạm giới hạn lượt gọi API (429/Quota). Vui lòng đợi 1 phút, chuyển sang model nhẹ hơn (Gemini 2.5 Flash-Lite) hoặc kiểm tra hạn mức tại aistudio.google.com.';
   }
   if (upper.includes('PERMISSION_DENIED') || upper.includes('403') || extractedCode === '403') {
-    return `Khóa Gemini API bị từ chối quyền truy cập (403). Hãy kiểm tra lại quyền API key hoặc đổi Model trong "Cài đặt AI". (${extractedMessage.slice(0, 120)})`;
+    const detail = extractedMessage.startsWith('{') ? '' : ` (${extractedMessage.slice(0, 160)})`;
+    return `Khóa Gemini API bị từ chối quyền truy cập (403). Hãy kiểm tra lại quyền API key hoặc đổi Model trong "Cài đặt AI".${detail}`;
   }
   if (upper.includes('UNAVAILABLE') || upper.includes('OVERLOADED') || upper.includes('"CODE":503') || extractedCode === '503') {
     return 'Máy chủ AI Gemini đang quá tải tạm thời (503). Vui lòng thử gửi lại sau vài giây hoặc đổi sang model khác trong "Cài đặt AI".';
