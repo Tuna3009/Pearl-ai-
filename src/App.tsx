@@ -55,6 +55,7 @@ const NewsSection = lazyWithRetry(() =>
 );
 import type {
   AgentBriefing,
+  AgentConfigStatus,
   ChatMessage,
   Fp8ForkForecast,
   GithubFeedResponse,
@@ -120,6 +121,64 @@ const STORAGE_PERYN_ADDR_KEY = 'pearl_pulse_peryn_address_v1';
 const STORAGE_CUSTOM_P2P_KEY = 'pearl_pulse_custom_p2p_v1';
 const STORAGE_RENTAL_SCENARIO_KEY = 'pearl_pulse_rental_scenario_v1';
 const STORAGE_SNAPSHOT_CACHE_KEY = 'pearl_pulse_live_snapshot_v1';
+const STORAGE_CHAT_HISTORY_KEY = 'pearl_pulse_chat_history_v1';
+const STORAGE_GEMINI_KEY = 'pearl_pulse_gemini_api_key_v1';
+const STORAGE_GEMINI_MODEL = 'pearl_pulse_gemini_model_v1';
+
+const DEFAULT_AGENT_CONFIG: AgentConfigStatus = {
+  hasServerKey: false,
+  defaultModel: 'gemini-2.5-flash',
+  models: [
+    {
+      id: 'auto',
+      label: 'Tự động (Khuyên dùng)',
+      description: 'Ưu tiên Gemini 2.5 Flash, tự động dự phòng khi chạm hạn mức',
+    },
+    {
+      id: 'gemini-2.5-flash',
+      label: 'Gemini 2.5 Flash',
+      description: 'Cân bằng tốc độ và chất lượng, tương thích tốt API key cá nhân',
+    },
+    {
+      id: 'gemini-2.5-pro',
+      label: 'Gemini 2.5 Pro',
+      description: 'Phân tích chuyên sâu dàn đào, FP8 và tối ưu lợi nhuận',
+    },
+    {
+      id: 'gemini-2.5-flash-lite',
+      label: 'Gemini 2.5 Flash-Lite',
+      description: 'Phản hồi siêu nhanh, tiết kiệm hạn mức API miễn phí',
+    },
+    {
+      id: 'gemini-2.0-flash',
+      label: 'Gemini 2.0 Flash',
+      description: 'Model ổn định, độ phủ rộng trên nhiều dự án Google Cloud',
+    },
+  ],
+};
+
+function loadSavedChatMessages(): ChatMessage[] {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_CHAT_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (m): m is ChatMessage =>
+          Boolean(m) &&
+          typeof m === 'object' &&
+          typeof m.id === 'string' &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.content === 'string' &&
+          m.content.trim().length > 0 &&
+          typeof m.timestamp === 'string'
+      )
+      .slice(-60);
+  } catch {
+    return [];
+  }
+}
 
 interface CachedLiveSnapshot {
   peryn: PerynMinerSnapshot | null;
@@ -275,8 +334,22 @@ export default function App() {
   const lastBtcRef = useRef<number | null>(initialSnapshot?.macro?.btc?.priceUsd ?? null);
   const lastXauRef = useRef<number | null>(initialSnapshot?.macro?.xau?.priceUsd ?? null);
 
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [agentConfig, setAgentConfig] = useState<AgentConfigStatus>(DEFAULT_AGENT_CONFIG);
+  const [customGeminiKey, setCustomGeminiKey] = useState<string>(() =>
+    loadFromStorage<string>(STORAGE_GEMINI_KEY, '')
+  );
+  const [selectedGeminiModel, setSelectedGeminiModel] = useState<string>(() =>
+    loadFromStorage<string>(STORAGE_GEMINI_MODEL, 'auto')
+  );
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() => loadSavedChatMessages());
   const [chatSending, setChatSending] = useState<boolean>(false);
+  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
+  const customGeminiKeyRef = useRef(customGeminiKey);
+  customGeminiKeyRef.current = customGeminiKey;
+  const selectedGeminiModelRef = useRef(selectedGeminiModel);
+  selectedGeminiModelRef.current = selectedGeminiModel;
+
   const [scanLogs, setScanLogs] = useState<ScanLogEntry[]>([]);
   const [isScanningAll, setIsScanningAll] = useState<boolean>(false);
 
@@ -338,6 +411,50 @@ export default function App() {
       // Ignore
     }
   }, [rentalScenario]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_GEMINI_KEY, JSON.stringify(customGeminiKey));
+    } catch {
+      // Ignore
+    }
+  }, [customGeminiKey]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_GEMINI_MODEL, JSON.stringify(selectedGeminiModel));
+    } catch {
+      // Ignore
+    }
+  }, [selectedGeminiModel]);
+
+  useEffect(() => {
+    if (chatSending) return;
+    try {
+      const toSave = chatMessages.filter((m) => m.content.trim().length > 0).slice(-60);
+      window.localStorage.setItem(STORAGE_CHAT_HISTORY_KEY, JSON.stringify(toSave));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [chatMessages, chatSending]);
+
+  // Load server AI agent config (whether server GEMINI_API_KEY is present & model catalog)
+  useEffect(() => {
+    let active = true;
+    fetchWithTimeout('/api/agent/config', {}, 8000)
+      .then((res) => (res.ok ? (res.json() as Promise<AgentConfigStatus>) : null))
+      .then((cfg) => {
+        if (active && cfg && Array.isArray(cfg.models) && cfg.models.length > 0) {
+          setAgentConfig(cfg);
+        }
+      })
+      .catch(() => {
+        // Keep DEFAULT_AGENT_CONFIG fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const fetchGithubData = useCallback(
     async (slugs: string[], force = false): Promise<GithubFeedResponse | null> => {
@@ -616,7 +733,11 @@ export default function App() {
         const params = new URLSearchParams();
         if (mainnetHeight) params.set('mainnetHeight', String(mainnetHeight));
         if (force) params.set('force', '1');
-        const res = await fetchWithTimeout(`/api/fp8-forecast?${params.toString()}`, {}, 22_000);
+        const headers: Record<string, string> = {};
+        if (customGeminiKeyRef.current.trim()) {
+          headers['x-gemini-api-key'] = customGeminiKeyRef.current.trim();
+        }
+        const res = await fetchWithTimeout(`/api/fp8-forecast?${params.toString()}`, { headers }, 22_000);
         const forecast = await parseJsonSafe<Fp8ForkForecast>(
           res,
           'Không thể phân tích lịch FP8.'
@@ -690,11 +811,15 @@ export default function App() {
       setBriefingLoading(true);
       setBriefingError(null);
       try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (customGeminiKeyRef.current.trim()) {
+          headers['x-gemini-api-key'] = customGeminiKeyRef.current.trim();
+        }
         const res = await fetchWithTimeout(
           '/api/agent/brief',
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers,
             body: JSON.stringify({ github: gh, price: pr, news: nw, peryn: py, fp8: fp, force }),
           },
           22_000
@@ -1041,63 +1166,265 @@ export default function App() {
     return `${perynLine}\n${fp8Line}\n${priceLine}\n${rentalLine}\nGitHub: ${repoLine || 'chưa có'}\nTin X: ${newsLine || 'chưa có'}`;
   }, [peryn, fp8, github, price, news, rental, effectiveP2pRate]);
 
-  const handleSendChat = async (text: string) => {
-    const userMsg: ChatMessage = {
-      id: `msg-u-${Date.now()}`,
-      role: 'user',
-      content: text,
-      timestamp: new Date().toISOString(),
-    };
-    const historyPayload = chatMessages
-      .filter((m) => !m.isError)
-      .slice(-10)
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+  const handleStopChat = useCallback(() => {
+    chatAbortRef.current?.abort();
+  }, []);
 
-    setChatMessages((prev) => [...prev, userMsg]);
-    setChatSending(true);
+  const streamAgentReply = useCallback(
+    async (
+      promptText: string,
+      historyPayload: Array<{ role: 'user' | 'assistant'; content: string }>,
+      botMsgId: string
+    ) => {
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
+      setChatSending(true);
+      setStreamingMessageId(botMsgId);
 
-    try {
-      const res = await fetch('/api/agent/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          history: historyPayload,
-          contextSummary: liveContextSummary,
-        }),
-      });
-      const json = await parseJsonSafe<{ reply: string; sources?: ChatMessage['sources'] }>(
-        res,
-        'AI Agent tạm thời không thể phản hồi lúc này. Vui lòng thử gửi lại sau vài giây.'
+      let accumulated = '';
+      let streamErrorMessage: string | null = null;
+      let receivedDone = false;
+
+      try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (customGeminiKeyRef.current.trim()) {
+          headers['x-gemini-api-key'] = customGeminiKeyRef.current.trim();
+        }
+
+        const res = await fetch('/api/agent/chat/stream', {
+          method: 'POST',
+          headers,
+          signal: controller.signal,
+          body: JSON.stringify({
+            message: promptText,
+            history: historyPayload,
+            contextSummary: liveContextSummary,
+            model: selectedGeminiModelRef.current,
+          }),
+        });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+          // Handle JSON error or fallback non-streaming response cleanly
+          const parsed = await parseJsonSafe<{
+            reply?: string;
+            modelUsed?: string;
+            sources?: ChatMessage['sources'];
+          }>(
+            res,
+            'AI Agent tạm thời không thể phản hồi lúc này. Vui lòng thử gửi lại sau vài giây.'
+          );
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId
+                ? {
+                    ...m,
+                    content: parsed.reply || 'AI Agent chưa trả về nội dung.',
+                    modelUsed: parsed.modelUsed,
+                    sources: parsed.sources || [],
+                    isError: false,
+                  }
+                : m
+            )
+          );
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        const processEventBlock = (rawBlock: string) => {
+          const lines = rawBlock.split(/\r?\n/);
+          let eventName = 'message';
+          const dataLines: string[] = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length === 0) return;
+          let payload: Record<string, unknown>;
+          try {
+            payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (eventName === 'chunk' && typeof payload.text === 'string') {
+            accumulated += payload.text;
+            const nextText = accumulated;
+            setChatMessages((prev) =>
+              prev.map((m) => (m.id === botMsgId ? { ...m, content: nextText } : m))
+            );
+          } else if (eventName === 'done') {
+            receivedDone = true;
+            const modelUsed =
+              typeof payload.modelUsed === 'string' ? payload.modelUsed : undefined;
+            const sources = Array.isArray(payload.sources)
+              ? (payload.sources as ChatMessage['sources'])
+              : [];
+            setChatMessages((prev) =>
+              prev.map((m) =>
+                m.id === botMsgId
+                  ? {
+                      ...m,
+                      content: accumulated.trim() || 'AI Agent chưa trả về nội dung.',
+                      modelUsed,
+                      sources,
+                      isError: false,
+                    }
+                  : m
+              )
+            );
+          } else if (eventName === 'error') {
+            streamErrorMessage =
+              typeof payload.error === 'string'
+                ? payload.error
+                : 'AI Agent gặp sự cố khi xử lý câu hỏi.';
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+            const blocks = buffer.split(/\r?\n\r?\n/);
+            buffer = blocks.pop() ?? '';
+            for (const block of blocks) {
+              if (block.trim()) processEventBlock(block);
+            }
+          }
+          if (done) {
+            if (buffer.trim()) processEventBlock(buffer);
+            break;
+          }
+        }
+
+        if (streamErrorMessage) {
+          throw new Error(streamErrorMessage);
+        }
+        if (!receivedDone && !accumulated.trim()) {
+          throw new Error('Kết nối tới AI Agent bị ngắt trước khi nhận phản hồi.');
+        }
+      } catch (err) {
+        const isAbort =
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError');
+
+        if (isAbort) {
+          setChatMessages((prev) => {
+            if (!accumulated.trim()) {
+              return prev.filter((m) => m.id !== botMsgId);
+            }
+            return prev.map((m) =>
+              m.id === botMsgId
+                ? { ...m, content: `${accumulated.trim()}\n\n*(Đã dừng tạo phản hồi)*` }
+                : m
+            );
+          });
+        } else {
+          const errText = formatApiErrorVi(
+            err,
+            'AI Agent tạm thời gián đoạn kết nối. Bạn vui lòng bấm gửi lại sau ít giây.'
+          );
+          setChatMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId
+                ? {
+                    ...m,
+                    content: accumulated.trim()
+                      ? `${accumulated.trim()}\n\n> ⚠️ Kết nối gián đoạn: ${errText}`
+                      : errText,
+                    isError: !accumulated.trim(),
+                  }
+                : m
+            )
+          );
+        }
+      } finally {
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
+        setChatSending(false);
+        setStreamingMessageId(null);
+      }
+    },
+    [liveContextSummary]
+  );
+
+  const handleSendChat = useCallback(
+    async (text: string) => {
+      if (chatSending) return;
+      const nowIso = new Date().toISOString();
+      const userMsg: ChatMessage = {
+        id: `msg-u-${Date.now()}`,
+        role: 'user',
+        content: text,
+        timestamp: nowIso,
+      };
+      const botMsgId = `msg-a-${Date.now() + 1}`;
+      const botPlaceholder: ChatMessage = {
+        id: botMsgId,
+        role: 'assistant',
+        content: '',
+        timestamp: nowIso,
+      };
+      const historyPayload = chatMessages
+        .filter((m) => !m.isError && m.content.trim().length > 0)
+        .slice(-12)
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+        }));
+
+      setChatMessages((prev) => [...prev, userMsg, botPlaceholder]);
+      await streamAgentReply(text, historyPayload, botMsgId);
+    },
+    [chatMessages, chatSending, streamAgentReply]
+  );
+
+  const handleRetryChatError = useCallback(
+    async (errorMessageId: string) => {
+      if (chatSending) return;
+      const errorIdx = chatMessages.findIndex((m) => m.id === errorMessageId);
+      if (errorIdx < 0) return;
+
+      // Find the preceding user message to resend cleanly without duplicating it
+      let userIdx = -1;
+      for (let i = errorIdx - 1; i >= 0; i--) {
+        if (chatMessages[i].role === 'user') {
+          userIdx = i;
+          break;
+        }
+      }
+      if (userIdx < 0) return;
+
+      const promptText = chatMessages[userIdx].content;
+      const historyPayload = chatMessages
+        .slice(0, userIdx)
+        .filter((m) => !m.isError && m.content.trim().length > 0)
+        .slice(-12)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const botMsgId = `msg-a-${Date.now()}`;
+      const botPlaceholder: ChatMessage = {
+        id: botMsgId,
+        role: 'assistant',
+        content: '',
+        timestamp: new Date().toISOString(),
+      };
+
+      // Replace the failed error bubble in place to preserve chronological order
+      setChatMessages((prev) =>
+        prev.map((m) => (m.id === errorMessageId ? botPlaceholder : m))
       );
-
-      const botMsg: ChatMessage = {
-        id: `msg-a-${Date.now()}`,
-        role: 'assistant',
-        content: json.reply,
-        sources: json.sources || [],
-        timestamp: new Date().toISOString(),
-      };
-      setChatMessages((prev) => [...prev, botMsg]);
-    } catch (err) {
-      const errorMsg: ChatMessage = {
-        id: `msg-e-${Date.now()}`,
-        role: 'assistant',
-        content: formatApiErrorVi(
-          err,
-          'AI Agent tạm thời gián đoạn kết nối. Bạn vui lòng bấm gửi lại sau ít giây.'
-        ),
-        timestamp: new Date().toISOString(),
-        isError: true,
-      };
-      setChatMessages((prev) => [...prev, errorMsg]);
-    } finally {
-      setChatSending(false);
-    }
-  };
+      await streamAgentReply(promptText, historyPayload, botMsgId);
+    },
+    [chatMessages, chatSending, streamAgentReply]
+  );
 
   const currentNavItem = NAV_ITEMS.find((i) => i.id === activeNav) || NAV_ITEMS[0];
   const formattedCountdown = `${String(Math.floor(countdownSec / 60)).padStart(2, '0')}:${String(
@@ -1379,9 +1706,24 @@ export default function App() {
               <AgentChatSection
                 messages={chatMessages}
                 sending={chatSending}
+                streamingMessageId={streamingMessageId}
                 contextReadySummary={`Đã nạp: Gate ${price?.priceUsd ? formatUsd(price.priceUsd, 4) : 'đang quét'} · P2P ${effectiveP2pRate.toLocaleString('vi-VN')} ₫/USDT · Peryn ${peryn ? `${peryn.estimatedDailyPrl.toFixed(2)} PRL/ngày` : 'đang quét'} · FP8 & ${github?.repos.length ?? 0} kho GitHub`}
-                onSendMessage={handleSendChat}
-                onClearChat={() => setChatMessages([])}
+                agentConfig={agentConfig}
+                customApiKey={customGeminiKey}
+                selectedModel={selectedGeminiModel}
+                onChangeCustomApiKey={setCustomGeminiKey}
+                onChangeSelectedModel={setSelectedGeminiModel}
+                onSendMessage={(text) => void handleSendChat(text)}
+                onRetryError={(errId) => void handleRetryChatError(errId)}
+                onStopStreaming={handleStopChat}
+                onClearChat={() => {
+                  setChatMessages([]);
+                  try {
+                    window.localStorage.removeItem(STORAGE_CHAT_HISTORY_KEY);
+                  } catch {
+                    // Ignore
+                  }
+                }}
               />
             )}
 
