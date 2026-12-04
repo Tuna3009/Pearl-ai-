@@ -517,6 +517,26 @@ export default function App() {
     setPrice(snap);
   }, []);
 
+  // Keep browser tab title updated with live PRL price & 24h change (e.g. "PRL $1.5624 +4.4% · Pearl Pulse")
+  useEffect(() => {
+    if (
+      price?.priceUsd !== null &&
+      price?.priceUsd !== undefined &&
+      Number.isFinite(price.priceUsd)
+    ) {
+      const priceStr = formatUsd(price.priceUsd, 4);
+      const pctStr =
+        price.change24hPercent !== null &&
+        price.change24hPercent !== undefined &&
+        Number.isFinite(price.change24hPercent)
+          ? ` ${price.change24hPercent >= 0 ? '+' : ''}${price.change24hPercent.toFixed(1)}%`
+          : '';
+      document.title = `PRL ${priceStr}${pctStr} · Pearl Pulse`;
+    } else {
+      document.title = 'PRL · Pearl Pulse';
+    }
+  }, [price?.priceUsd, price?.change24hPercent]);
+
   const fetchPriceData = useCallback(
     async (force = false): Promise<PearlPriceSnapshot | null> => {
       setPriceLoading(true);
@@ -569,13 +589,14 @@ export default function App() {
 
     const scheduleNext = () => {
       if (!active) return;
-      const delayMs = computePollBackoffMs(6000, consecutiveFailures, 30_000);
+      const baseMs = document.visibilityState === 'hidden' ? 15_000 : 6000;
+      const delayMs = computePollBackoffMs(baseMs, consecutiveFailures, 45_000);
       timerId = window.setTimeout(() => void pollOnce(), delayMs);
     };
 
     const pollOnce = async () => {
       if (!active) return;
-      if (document.visibilityState === 'hidden' || navigator.onLine === false) {
+      if (navigator.onLine === false) {
         scheduleNext();
         return;
       }
