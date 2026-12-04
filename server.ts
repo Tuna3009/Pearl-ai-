@@ -10,6 +10,7 @@ import {
   getGeminiPublicConfig,
   hasServerGeminiKey,
   streamChatWithPearlAgent,
+  testGeminiApiKey,
 } from './server/gemini.ts';
 
 // Load .env.local first (local developer overrides, matching README.md), then .env
@@ -69,6 +70,19 @@ async function startServer() {
 
   app.get('/api/agent/config', (_req, res) => {
     res.json(getGeminiPublicConfig());
+  });
+
+  app.post('/api/agent/test-key', async (req, res) => {
+    try {
+      const customApiKey = req.header('x-gemini-api-key') || undefined;
+      const result = await testGeminiApiKey(customApiKey);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: formatApiErrorVi(err, 'Không thể kết nối tới Google Gemini API bằng khóa này.'),
+      });
+    }
   });
 
   // Fast single-round-trip bootstrap for primary above-the-fold dashboard feeds
