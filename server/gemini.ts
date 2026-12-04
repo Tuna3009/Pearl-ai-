@@ -1,6 +1,8 @@
 import type { GoogleGenAI } from '@google/genai';
 import type {
   AgentBriefing,
+  AgentConfigStatus,
+  AgentModelOption,
   Fp8ForkForecast,
   GithubFeedResponse,
   GroundingSource,
@@ -18,34 +20,169 @@ import {
 } from '../src/utils/pearlLogic.ts';
 import type { PearlDevDeepDigest } from './githubService.ts';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
-const FALLBACK_MODEL_NAME = 'gemini-3.1-flash-lite';
+export const AVAILABLE_GEMINI_MODELS: AgentModelOption[] = [
+  {
+    id: 'auto',
+    label: 'Tự động (Khuyên dùng)',
+    description: 'Ưu tiên Gemini 2.5 Flash, tự động dự phòng khi chạm hạn mức',
+  },
+  {
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    description: 'Cân bằng tốc độ và chất lượng, tương thích tốt API key cá nhân',
+  },
+  {
+    id: 'gemini-2.5-pro',
+    label: 'Gemini 2.5 Pro',
+    description: 'Phân tích chuyên sâu dàn đào, FP8 và tối ưu lợi nhuận',
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash-Lite',
+    description: 'Phản hồi siêu nhanh, tiết kiệm hạn mức API miễn phí',
+  },
+  {
+    id: 'gemini-2.0-flash',
+    label: 'Gemini 2.0 Flash',
+    description: 'Model ổn định, độ phủ rộng trên nhiều dự án Google Cloud',
+  },
+  {
+    id: 'gemini-3.1-flash-lite',
+    label: 'Gemini 3.1 Flash-Lite',
+    description: 'Model thế hệ mới (nếu tài khoản API đã mở quyền)',
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    label: 'Gemini 4 Hydrogen',
+    description: 'Model AI Studio Preview (nếu tài khoản hỗ trợ)',
+  },
+];
+
+const DEFAULT_PRIMARY_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const FALLBACK_MODEL_CHAIN = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+  'gemini-2.5-pro',
+  'gemini-3.1-flash-lite',
+] as const;
+
+const DEFAULT_CHAT_SOURCES: GroundingSource[] = [
+  { title: 'Gate.io Spot — PEARL/USDT', url: 'https://www.gate.com/trade/PEARL_USDT' },
+  { title: 'Gate.io P2P — USDT/VND', url: 'https://www.gate.com/p2p/sell/USDT-VND' },
+  { title: 'GitHub pearl-research-labs/pearl', url: 'https://github.com/pearl-research-labs/pearl' },
+  { title: 'X chính thức (@prlnet)', url: 'https://x.com/prlnet' },
+];
 
 type GenAiModule = typeof import('@google/genai');
+type GenerateContentConfig = NonNullable<
+  Parameters<GoogleGenAI['models']['generateContent']>[0]['config']
+>;
 let cachedSdkModule: GenAiModule | null = null;
-let cachedClient: GoogleGenAI | null = null;
+let cachedServerClient: GoogleGenAI | null = null;
+let cachedServerApiKey = '';
 
-async function getGeminiContext(): Promise<{ ai: GoogleGenAI; sdk: GenAiModule }> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+export function sanitizeGeminiApiKey(raw: string | undefined | null): string {
+  if (!raw) return '';
+  let cleaned = raw.trim();
+  if (/^GEMINI_API_KEY\s*=/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^GEMINI_API_KEY\s*=/i, '').trim();
+  }
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned || /^MY_GEMINI_API_KEY$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function hasServerGeminiKey(): boolean {
+  return Boolean(sanitizeGeminiApiKey(process.env.GEMINI_API_KEY));
+}
+
+export function getGeminiPublicConfig(): AgentConfigStatus {
+  return {
+    hasServerKey: hasServerGeminiKey(),
+    defaultModel: DEFAULT_PRIMARY_MODEL,
+    models: AVAILABLE_GEMINI_MODELS,
+  };
+}
+
+function sanitizeRequestedModel(raw: string | undefined | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned === 'auto') return '';
+  // Allow standard Gemini model IDs only
+  if (!/^[a-zA-Z0-9._-]{3,64}$/.test(cleaned)) return '';
+  return cleaned;
+}
+
+function resolveCandidateModels(requestedModel?: string | null): string[] {
+  const custom = sanitizeRequestedModel(requestedModel);
+  const ordered = [custom || DEFAULT_PRIMARY_MODEL, ...FALLBACK_MODEL_CHAIN];
+  const unique: string[] = [];
+  for (const m of ordered) {
+    if (m && !unique.includes(m)) {
+      unique.push(m);
+    }
+  }
+  return unique;
+}
+
+function supportsThinkingLevel(model: string): boolean {
+  return /^gemini-(?:3|4)/i.test(model);
+}
+
+function buildModelConfig(
+  model: string,
+  baseConfig: GenerateContentConfig | undefined,
+  sdk: GenAiModule,
+  preferLowThinking = false
+): GenerateContentConfig | undefined {
+  const next: GenerateContentConfig = { ...(baseConfig || {}) };
+  if (preferLowThinking && supportsThinkingLevel(model) && sdk.ThinkingLevel?.LOW) {
+    next.thinkingConfig = { thinkingLevel: sdk.ThinkingLevel.LOW };
+  } else {
+    delete next.thinkingConfig;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+async function getGeminiContext(
+  overrideApiKey?: string
+): Promise<{ ai: GoogleGenAI; sdk: GenAiModule }> {
+  const customKey = sanitizeGeminiApiKey(overrideApiKey);
+  const serverKey = sanitizeGeminiApiKey(process.env.GEMINI_API_KEY);
+  const apiKey = customKey || serverKey;
+
   if (!apiKey) {
     throw new Error(
-      'Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng thiết lập khóa API trong Settings > Secrets.'
+      'Chưa có GEMINI_API_KEY hợp lệ. Hãy nhập API key (bắt đầu bằng AIza...) trong nút "Cài đặt AI" ở góc trên khung chat, hoặc cấu hình GEMINI_API_KEY trong file .env.local / Render Environment.'
     );
   }
+
   if (!cachedSdkModule) {
     cachedSdkModule = await import('@google/genai');
   }
-  if (!cachedClient) {
-    cachedClient = new cachedSdkModule.GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+
+  // Never cache a user-supplied per-request key in the shared server singleton
+  if (customKey) {
+    return {
+      ai: new cachedSdkModule.GoogleGenAI({ apiKey: customKey }),
+      sdk: cachedSdkModule,
+    };
   }
-  return { ai: cachedClient, sdk: cachedSdkModule };
+
+  if (!cachedServerClient || cachedServerApiKey !== serverKey) {
+    cachedServerApiKey = serverKey;
+    cachedServerClient = new cachedSdkModule.GoogleGenAI({ apiKey: serverKey });
+  }
+
+  return { ai: cachedServerClient, sdk: cachedSdkModule };
 }
 
 function isRetryableGeminiError(err: unknown): boolean {
@@ -64,7 +201,18 @@ function isRetryableGeminiError(err: unknown): boolean {
   );
 }
 
-function isQuotaOrOverloadError(err: unknown): boolean {
+function isInvalidApiKeyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  const upper = msg.toUpperCase();
+  return (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('INVALID API KEY')
+  );
+}
+
+function shouldTryFallbackModel(err: unknown): boolean {
+  if (isInvalidApiKeyError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err || '');
   const upper = msg.toUpperCase();
   return (
@@ -72,52 +220,57 @@ function isQuotaOrOverloadError(err: unknown): boolean {
     upper.includes('RESOURCE_EXHAUSTED') ||
     upper.includes('503') ||
     upper.includes('UNAVAILABLE') ||
-    upper.includes('OVERLOADED')
+    upper.includes('OVERLOADED') ||
+    upper.includes('404') ||
+    upper.includes('NOT_FOUND') ||
+    upper.includes('403') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('INVALID_ARGUMENT') ||
+    upper.includes('UNSUPPORTED') ||
+    upper.includes('NOT SUPPORTED')
   );
 }
 
-async function generateContentWithRetry(
+async function generateContentWithFallback(
   ai: GoogleGenAI,
-  params: Parameters<GoogleGenAI['models']['generateContent']>[0],
-  maxAttempts = 2,
-  allowLiteFallback = false
-) {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await ai.models.generateContent(params);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxAttempts && isRetryableGeminiError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 900));
-        continue;
-      }
-      break;
-    }
+  sdk: GenAiModule,
+  params: {
+    contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+    config?: GenerateContentConfig;
+    requestedModel?: string | null;
+    preferLowThinking?: boolean;
+    maxAttemptsPerPrimary?: number;
   }
+): Promise<{ response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>; modelUsed: string }> {
+  const candidates = resolveCandidateModels(params.requestedModel);
+  const primaryAttempts = params.maxAttemptsPerPrimary ?? 2;
+  let lastErr: unknown;
 
-  // If the primary free-tier model hits transient 429/503 burst limits, retry on the secondary free-tier Gemini model
-  if (allowLiteFallback && params.model !== FALLBACK_MODEL_NAME && isQuotaOrOverloadError(lastErr)) {
-    const { thinkingConfig: _omitThinking, ...restConfig } = (params.config || {}) as Record<
-      string,
-      unknown
-    >;
-    const fallbackParams = {
-      ...params,
-      model: FALLBACK_MODEL_NAME,
-      config: Object.keys(restConfig).length > 0 ? restConfig : undefined,
-    };
-    for (let fbAttempt = 1; fbAttempt <= 2; fbAttempt++) {
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const model = candidates[idx];
+    const attempts = idx === 0 ? primaryAttempts : 1;
+    const modelConfig = buildModelConfig(model, params.config, sdk, params.preferLowThinking);
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
-        return await ai.models.generateContent(fallbackParams);
-      } catch (fallbackErr) {
-        lastErr = fallbackErr;
-        if (fbAttempt < 2 && isRetryableGeminiError(fallbackErr)) {
-          await new Promise((resolve) => setTimeout(resolve, 900));
+        const response = await ai.models.generateContent({
+          model,
+          contents: params.contents,
+          config: modelConfig,
+        });
+        return { response, modelUsed: model };
+      } catch (err) {
+        lastErr = err;
+        if (attempt < attempts && isRetryableGeminiError(err)) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 900));
           continue;
         }
         break;
       }
+    }
+
+    if (isInvalidApiKeyError(lastErr) || !shouldTryFallbackModel(lastErr)) {
+      break;
     }
   }
 
@@ -158,13 +311,14 @@ let inFlightBrief: Promise<AgentBriefing> | null = null;
 const BRIEF_TTL_MS = 10 * 60 * 1000;
 
 /**
- * Uses Gemini 4 Hydrogen to translate real fetched X / Pearl RSS items into
- * Vietnamese miner-focused summaries with category & sentiment classification.
+ * Translates real fetched X / Pearl RSS items into Vietnamese miner-focused summaries
+ * with category & sentiment classification.
  */
 export async function translateAndClassifyNewsWithGemini(
-  rawItems: RawRssItem[]
+  rawItems: RawRssItem[],
+  overrideApiKey?: string
 ): Promise<{ summaryVi: string; items: XNewsItem[] }> {
-  const { ai, sdk } = await getGeminiContext();
+  const { ai, sdk } = await getGeminiContext(overrideApiKey);
   const now = Date.now();
 
   const indexedInput = rawItems
@@ -195,11 +349,10 @@ Trả về DUY NHẤT 1 khối JSON \`\`\`json ... \`\`\`:
   ]
 }`;
 
-  const response = await generateContentWithRetry(ai, {
-    model: MODEL_NAME,
+  const { response } = await generateContentWithFallback(ai, sdk, {
     contents: prompt,
+    preferLowThinking: true,
     config: {
-      thinkingConfig: { thinkingLevel: sdk.ThinkingLevel.LOW },
       systemInstruction:
         'Bạn là biên tập viên AI chuyên dịch và phân tích tin tức X cho cộng đồng thợ đào coin Pearl (PRL) tại Việt Nam. Trung thực với nguồn gốc, không bịa đặt số liệu.',
     },
@@ -259,7 +412,8 @@ export async function generateMinerBriefing(
   news: XNewsFeedResponse | null,
   forceRefresh = false,
   peryn: PerynMinerSnapshot | null = null,
-  fp8: Fp8ForkForecast | null = null
+  fp8: Fp8ForkForecast | null = null,
+  overrideApiKey?: string
 ): Promise<AgentBriefing> {
   const now = Date.now();
   if (!forceRefresh && briefCache && now - briefCache.fetchedAt < BRIEF_TTL_MS) {
@@ -270,34 +424,32 @@ export async function generateMinerBriefing(
   }
 
   const job = (async (): Promise<AgentBriefing> => {
-  const { ai, sdk } = await getGeminiContext();
+    const githubDigest = (github?.repos || [])
+      .slice(0, 5)
+      .map(
+        (r) =>
+          `- ${r.slug}: release=${r.latestRelease?.tagName || 'chưa có'}, push cuối=${r.pushedAt}, commit mới nhất="${r.recentCommits[0]?.message || 'không rõ'}"`
+      )
+      .join('\n');
 
-  const githubDigest = (github?.repos || [])
-    .slice(0, 5)
-    .map(
-      (r) =>
-        `- ${r.slug}: release=${r.latestRelease?.tagName || 'chưa có'}, push cuối=${r.pushedAt}, commit mới nhất="${r.recentCommits[0]?.message || 'không rõ'}"`
-    )
-    .join('\n');
+    const newsDigest = (news?.items || [])
+      .slice(0, 5)
+      .map((n) => `- [${n.category} | ${n.sentiment}] ${n.headline}: ${n.summary}`)
+      .join('\n');
 
-  const newsDigest = (news?.items || [])
-    .slice(0, 5)
-    .map((n) => `- [${n.category} | ${n.sentiment}] ${n.headline}: ${n.summary}`)
-    .join('\n');
+    const priceDigest = price
+      ? `Giá PRL hiện tại: ${price.priceUsd !== null ? `$${price.priceUsd} (${price.priceVnd ?? ''} VND)` : 'chưa có'} | Biến động 24h: ${price.change24hPercent !== null ? `${price.change24hPercent.toFixed(2)}%` : 'N/A'} | Biên độ 24h: ${price.low24hUsd ?? '?'} - ${price.high24hUsd ?? '?'} USD | Khối lượng 24h: ${price.volume24hUsd ?? 'N/A'} USD | Sàn: ${price.exchangeNote}`
+      : 'Chưa có dữ liệu giá.';
 
-  const priceDigest = price
-    ? `Giá PRL hiện tại: ${price.priceUsd !== null ? `$${price.priceUsd} (${price.priceVnd ?? ''} VND)` : 'chưa có'} | Biến động 24h: ${price.change24hPercent !== null ? `${price.change24hPercent.toFixed(2)}%` : 'N/A'} | Biên độ 24h: ${price.low24hUsd ?? '?'} - ${price.high24hUsd ?? '?'} USD | Khối lượng 24h: ${price.volume24hUsd ?? 'N/A'} USD | Sàn: ${price.exchangeNote}`
-    : 'Chưa có dữ liệu giá.';
+    const perynDigest = peryn
+      ? `Dàn đào Peryn của thợ đào (${peryn.address.slice(0, 14)}...): Hashrate 1h=${peryn.hashrate1hTh} TH/s, 24h=${peryn.hashrate24hTh} TH/s | Worker online: ${peryn.onlineWorkers}/${peryn.totalWorkers} | Thực nhận 24h: ${peryn.credited24hPrl.toFixed(2)} PRL | Ước tính/ngày: ${peryn.estimatedDailyPrl.toFixed(2)} PRL | Số dư chờ rút: ${peryn.balancePrl.toFixed(2)} PRL | Reject 24h: ${peryn.rejectRatePercent}% | Block Mainnet: ${peryn.mainnetHeight ?? 'N/A'}`
+      : 'Chưa có dữ liệu pool Peryn.';
 
-  const perynDigest = peryn
-    ? `Dàn đào Peryn của thợ đào (${peryn.address.slice(0, 14)}...): Hashrate 1h=${peryn.hashrate1hTh} TH/s, 24h=${peryn.hashrate24hTh} TH/s | Worker online: ${peryn.onlineWorkers}/${peryn.totalWorkers} | Thực nhận 24h: ${peryn.credited24hPrl.toFixed(2)} PRL | Ước tính/ngày: ${peryn.estimatedDailyPrl.toFixed(2)} PRL | Số dư chờ rút: ${peryn.balancePrl.toFixed(2)} PRL | Reject 24h: ${peryn.rejectRatePercent}% | Block Mainnet: ${peryn.mainnetHeight ?? 'N/A'}`
-    : 'Chưa có dữ liệu pool Peryn.';
+    const fp8Digest = fp8
+      ? `Trạng thái FP8 Hardfork: ${fp8.currentStage} | Dự báo Mainnet: ${fp8.estimatedMainnetWindow}`
+      : '';
 
-  const fp8Digest = fp8
-    ? `Trạng thái FP8 Hardfork: ${fp8.currentStage} | Dự báo Mainnet: ${fp8.estimatedMainnetWindow}`
-    : '';
-
-  const prompt = `Dựa trên dữ liệu thực tế vừa quét dưới đây về đồng coin Pearl (PRL) và dàn đào Peryn của người dùng, hãy đóng vai AI Agent trợ lý kỹ thuật cho thợ đào Việt Nam và tạo bản báo cáo hành động nhanh.
+    const prompt = `Dựa trên dữ liệu thực tế vừa quét dưới đây về đồng coin Pearl (PRL) và dàn đào Peryn của người dùng, hãy đóng vai AI Agent trợ lý kỹ thuật cho thợ đào Việt Nam và tạo bản báo cáo hành động nhanh.
 
 DỮ LIỆU DÀN ĐÀO PERYN CỦA NGƯỜI DÙNG:
 ${perynDigest}
@@ -323,101 +475,97 @@ Trả về DUY NHẤT 1 khối JSON \`\`\`json ... \`\`\`:
   "recommendedSteps": ["3 hành động cụ thể thợ đào nên làm ngay hôm nay"]
 }`;
 
-  type BriefParsed = {
-    headline?: string;
-    minerAction?: AgentBriefing['minerAction'];
-    executiveSummary?: string;
-    githubHighlights?: string[];
-    marketHighlights?: string[];
-    xSentimentHighlights?: string[];
-    recommendedSteps?: string[];
-  };
+    type BriefParsed = {
+      headline?: string;
+      minerAction?: AgentBriefing['minerAction'];
+      executiveSummary?: string;
+      githubHighlights?: string[];
+      marketHighlights?: string[];
+      xSentimentHighlights?: string[];
+      recommendedSteps?: string[];
+    };
 
-  let parsed: BriefParsed | null = null;
-  try {
-    const response = await generateContentWithRetry(
-      ai,
-      {
-        model: MODEL_NAME,
+    let parsed: BriefParsed | null = null;
+    try {
+      const { ai, sdk } = await getGeminiContext(overrideApiKey);
+      const { response } = await generateContentWithFallback(ai, sdk, {
         contents: prompt,
+        preferLowThinking: true,
         config: {
-          thinkingConfig: { thinkingLevel: sdk.ThinkingLevel.LOW },
           systemInstruction:
             'Bạn là AI Agent điều hành dàn trâu đào coin Pearl (PRL). Viết tiếng Việt thực chiến, trực diện, không sáo rỗng, ưu tiên an toàn ví, hiệu suất miner và lợi nhuận ròng.',
         },
-      },
-      2
-    );
-    parsed = parseJsonBlock<BriefParsed>(response.text);
-  } catch (err) {
-    console.warn('[agent-brief] Gemini rate-limited/unavailable, synthesizing live telemetry briefing:', err);
-  }
+      });
+      parsed = parseJsonBlock<BriefParsed>(response.text);
+    } catch (err) {
+      console.warn('[agent-brief] Gemini unavailable, synthesizing live telemetry briefing:', err);
+    }
 
-  const validActions: AgentBriefing['minerAction'][] = [
-    'Nên cập nhật ngay',
-    'Theo dõi sát',
-    'Vận hành ổn định',
-  ];
+    const validActions: AgentBriefing['minerAction'][] = [
+      'Nên cập nhật ngay',
+      'Theo dõi sát',
+      'Vận hành ổn định',
+    ];
 
-  const livePerynRate = peryn ? `${peryn.hashrate1hTh.toFixed(0)} TH/s` : '';
-  const liveDailyPrl = peryn ? `${peryn.estimatedDailyPrl.toFixed(2)} PRL/ngày` : '';
-  const livePriceStr = price?.priceUsd ? `$${price.priceUsd.toFixed(4)}` : '';
-  const latestCoreTag =
-    github?.repos.find((r) => r.slug === 'pearl-research-labs/pearl')?.latestRelease?.tagName ||
-    'v1.6.0';
+    const livePerynRate = peryn ? `${peryn.hashrate1hTh.toFixed(0)} TH/s` : '';
+    const liveDailyPrl = peryn ? `${peryn.estimatedDailyPrl.toFixed(2)} PRL/ngày` : '';
+    const livePriceStr = price?.priceUsd ? `$${price.priceUsd.toFixed(4)}` : '';
+    const latestCoreTag =
+      github?.repos.find((r) => r.slug === 'pearl-research-labs/pearl')?.latestRelease?.tagName ||
+      'v1.6.0';
 
-  const fallbackHeadline =
-    peryn && price?.priceUsd
-      ? `Dàn Peryn đạt ${livePerynRate} (~${liveDailyPrl}), PRL ở mức ${livePriceStr} — theo dõi tiến độ FP8 ${latestCoreTag}`
-      : 'Bản tin tổng hợp Pearl (PRL): Peryn, GitHub FP8, Giá & X';
+    const fallbackHeadline =
+      peryn && price?.priceUsd
+        ? `Dàn Peryn đạt ${livePerynRate} (~${liveDailyPrl}), PRL ở mức ${livePriceStr} — theo dõi tiến độ FP8 ${latestCoreTag}`
+        : 'Bản tin tổng hợp Pearl (PRL): Peryn, GitHub FP8, Giá & X';
 
-  const fallbackSummary =
-    peryn && price?.priceUsd
-      ? `Dàn đào Peryn (${peryn.onlineWorkers}/${peryn.totalWorkers} worker online) đang chạy ${livePerynRate} (reject ${peryn.rejectRatePercent}%), ước tính thu về ${liveDailyPrl} (~$${(peryn.estimatedDailyPrl * price.priceUsd).toFixed(2)}/ngày ở mức giá ${livePriceStr}). Về mã nguồn, pearl-research-labs vừa ra mắt ${latestCoreTag} kích hoạt FP8 (V4) trên testnet nhưng chưa chốt chiều cao block Mainnet.`
-      : 'AI Agent đã hoàn tất tổng hợp dữ liệu mới nhất từ dàn đào Peryn, các kho mã nguồn GitHub (bao gồm tiến độ FP8), giá PRL và thảo luận trên X.';
+    const fallbackSummary =
+      peryn && price?.priceUsd
+        ? `Dàn đào Peryn (${peryn.onlineWorkers}/${peryn.totalWorkers} worker online) đang chạy ${livePerynRate} (reject ${peryn.rejectRatePercent}%), ước tính thu về ${liveDailyPrl} (~$${(peryn.estimatedDailyPrl * price.priceUsd).toFixed(2)}/ngày ở mức giá ${livePriceStr}). Về mã nguồn, pearl-research-labs vừa ra mắt ${latestCoreTag} kích hoạt FP8 (V4) trên testnet nhưng chưa chốt chiều cao block Mainnet.`
+        : 'AI Agent đã hoàn tất tổng hợp dữ liệu mới nhất từ dàn đào Peryn, các kho mã nguồn GitHub (bao gồm tiến độ FP8), giá PRL và thảo luận trên X.';
 
-  const fallbackSteps: string[] = [
-    peryn
-      ? `Duy trì cấu hình dàn đào Peryn hiện tại (${peryn.hashrate1hTh.toFixed(0)} TH/s, tỷ lệ reject ${peryn.rejectRatePercent}% ổn định) và kiểm tra thanh toán tự động mỗi 2 giờ.`
-      : 'Kiểm tra kết nối pool Peryn và tỷ lệ share hợp lệ của dàn đào GPU.',
-    `Theo dõi sát bản phát hành tiếp theo sau ${latestCoreTag} từ pearl-research-labs bổ sung Certificate V4 cho reference miner trước khi Mainnet ấn định block FP8.`,
-    'Đối chiếu doanh thu ngày từ Peryn trong mục Tính lãi đào để chủ động ngưỡng chốt lời trả tiền điện theo biến động giá PRL.',
-  ];
+    const fallbackSteps: string[] = [
+      peryn
+        ? `Duy trì cấu hình dàn đào Peryn hiện tại (${peryn.hashrate1hTh.toFixed(0)} TH/s, tỷ lệ reject ${peryn.rejectRatePercent}% ổn định) và kiểm tra thanh toán tự động mỗi 2 giờ.`
+        : 'Kiểm tra kết nối pool Peryn và tỷ lệ share hợp lệ của dàn đào GPU.',
+      `Theo dõi sát bản phát hành tiếp theo sau ${latestCoreTag} từ pearl-research-labs bổ sung Certificate V4 cho reference miner trước khi Mainnet ấn định block FP8.`,
+      'Đối chiếu doanh thu ngày từ Peryn trong mục Tính lãi đào để chủ động ngưỡng chốt lời trả tiền điện theo biến động giá PRL.',
+    ];
 
-  const briefing: AgentBriefing = {
-    updatedAt: new Date().toISOString(),
-    headline: parsed?.headline || fallbackHeadline,
-    minerAction: validActions.includes(parsed?.minerAction as AgentBriefing['minerAction'])
-      ? (parsed!.minerAction as AgentBriefing['minerAction'])
-      : peryn && peryn.onlineWorkers > 0
-        ? 'Vận hành ổn định'
-        : 'Theo dõi sát',
-    executiveSummary: parsed?.executiveSummary || fallbackSummary,
-    githubHighlights:
-      Array.isArray(parsed?.githubHighlights) && parsed.githubHighlights.length > 0
-        ? parsed.githubHighlights.slice(0, 4).map(String)
-        : [
-            `pearl-research-labs/pearl đã phát hành ${latestCoreTag} (FP8 V4 trên testnet, chưa ấn định Mainnet).`,
-          ],
-    marketHighlights:
-      Array.isArray(parsed?.marketHighlights) && parsed.marketHighlights.length > 0
-        ? parsed.marketHighlights.slice(0, 4).map(String)
-        : livePriceStr
-          ? [`Giá PRL trực tiếp ở mức ${livePriceStr}, dàn Peryn ước tính ${liveDailyPrl || 'đang đồng bộ'}.`]
+    const briefing: AgentBriefing = {
+      updatedAt: new Date().toISOString(),
+      headline: parsed?.headline || fallbackHeadline,
+      minerAction: validActions.includes(parsed?.minerAction as AgentBriefing['minerAction'])
+        ? (parsed!.minerAction as AgentBriefing['minerAction'])
+        : peryn && peryn.onlineWorkers > 0
+          ? 'Vận hành ổn định'
+          : 'Theo dõi sát',
+      executiveSummary: parsed?.executiveSummary || fallbackSummary,
+      githubHighlights:
+        Array.isArray(parsed?.githubHighlights) && parsed.githubHighlights.length > 0
+          ? parsed.githubHighlights.slice(0, 4).map(String)
+          : [
+              `pearl-research-labs/pearl đã phát hành ${latestCoreTag} (FP8 V4 trên testnet, chưa ấn định Mainnet).`,
+            ],
+      marketHighlights:
+        Array.isArray(parsed?.marketHighlights) && parsed.marketHighlights.length > 0
+          ? parsed.marketHighlights.slice(0, 4).map(String)
+          : livePriceStr
+            ? [`Giá PRL trực tiếp ở mức ${livePriceStr}, dàn Peryn ước tính ${liveDailyPrl || 'đang đồng bộ'}.`]
+            : [],
+      xSentimentHighlights:
+        Array.isArray(parsed?.xSentimentHighlights) && parsed.xSentimentHighlights.length > 0
+          ? parsed.xSentimentHighlights.slice(0, 4).map(String)
           : [],
-    xSentimentHighlights:
-      Array.isArray(parsed?.xSentimentHighlights) && parsed.xSentimentHighlights.length > 0
-        ? parsed.xSentimentHighlights.slice(0, 4).map(String)
-        : [],
-    recommendedSteps:
-      Array.isArray(parsed?.recommendedSteps) && parsed.recommendedSteps.length > 0
-        ? parsed.recommendedSteps.slice(0, 4).map(String)
-        : fallbackSteps,
-    sources: [...(price?.sources || []), ...(news?.sources || [])].slice(0, 8),
-  };
+      recommendedSteps:
+        Array.isArray(parsed?.recommendedSteps) && parsed.recommendedSteps.length > 0
+          ? parsed.recommendedSteps.slice(0, 4).map(String)
+          : fallbackSteps,
+      sources: [...(price?.sources || []), ...(news?.sources || [])].slice(0, 8),
+    };
 
-  briefCache = { data: briefing, fetchedAt: Date.now() };
-  return briefing;
+    briefCache = { data: briefing, fetchedAt: Date.now() };
+    return briefing;
   })();
 
   if (!forceRefresh) inFlightBrief = job;
@@ -439,7 +587,8 @@ const FP8_TTL_MS = 15 * 60 * 1000;
 export async function analyzeFp8HardforkWithGemini(
   digest: PearlDevDeepDigest,
   mainnetHeight: number | null,
-  forceRefresh = false
+  forceRefresh = false,
+  overrideApiKey?: string
 ): Promise<Fp8ForkForecast> {
   const now = Date.now();
   if (!forceRefresh && fp8Cache && now - fp8Cache.fetchedAt < FP8_TTL_MS) {
@@ -453,11 +602,9 @@ export async function analyzeFp8HardforkWithGemini(
   }
 
   const job = (async (): Promise<Fp8ForkForecast> => {
-  const { ai, sdk } = await getGeminiContext();
-  const { Type } = sdk;
-  const todayStr = new Date().toISOString().slice(0, 10);
+    const todayStr = new Date().toISOString().slice(0, 10);
 
-  const prompt = `Hôm nay là ngày ${todayStr}. Chiều cao block Mainnet Pearl hiện tại: ${mainnetHeight ? mainnetHeight.toLocaleString('en-US') : 'khoảng 150,000+'}.
+    const prompt = `Hôm nay là ngày ${todayStr}. Chiều cao block Mainnet Pearl hiện tại: ${mainnetHeight ? mainnetHeight.toLocaleString('en-US') : 'khoảng 150,000+'}.
 Hãy đọc RẤT KỸ toàn bộ ghi chú phát hành (Release Notes) và danh sách Commit mới nhất từ tổ chức GitHub chính thức https://github.com/pearl-research-labs dưới đây để đưa ra nhận định kỹ thuật có căn cứ về việc **KHI NÀO PEARL MAINNET SẼ HARDFORK LÊN FP8 (Certificate V4)**.
 
 === FULL RELEASE NOTES (pearl-research-labs/pearl) ===
@@ -475,147 +622,148 @@ Yêu cầu phân tích:
 3. Dựa trên nhịp độ release thực tế (khoảng cách giữa v1.5.5 -> v1.5.7 -> v1.5.8 -> v1.6.0) và danh sách việc còn lại, đưa ra dự đoán khung thời gian khả dĩ nhất để Mainnet fork lên FP8, kèm mức độ tự tin trung thực (tuyệt đối KHÔNG bịa số block kích hoạt mainnet nếu dev ghi rõ chưa có).
 4. Đưa ra lời khuyên thực chiến cho thợ đào GPU đang chạy trên Peryn chuẩn bị gì trước thời điểm FP8.`;
 
-  type Fp8ParsedResult = {
-    currentStage?: string;
-    estimatedMainnetWindow?: string;
-    confidenceLabel?: string;
-    testnetSummary?: string;
-    executiveAnalysisVi?: string;
-    completedMilestones?: string[];
-    remainingBlockers?: string[];
-    minerPreparationVi?: string;
-  };
+    type Fp8ParsedResult = {
+      currentStage?: string;
+      estimatedMainnetWindow?: string;
+      confidenceLabel?: string;
+      testnetSummary?: string;
+      executiveAnalysisVi?: string;
+      completedMilestones?: string[];
+      remainingBlockers?: string[];
+      minerPreparationVi?: string;
+    };
 
-  let parsed: Fp8ParsedResult | null = null;
+    let parsed: Fp8ParsedResult | null = null;
 
-  try {
-    const response = await generateContentWithRetry(ai, {
-      model: MODEL_NAME,
-      contents: prompt,
-      config: {
-        thinkingConfig: { thinkingLevel: sdk.ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            currentStage: {
-              type: Type.STRING,
-              description:
-                'Tóm tắt giai đoạn hiện tại trong 1 dòng (VD: Đã kích hoạt trên Testnet & Testnet2 — Chưa ấn định block Mainnet)',
+    try {
+      const { ai, sdk } = await getGeminiContext(overrideApiKey);
+      const { Type } = sdk;
+      const { response } = await generateContentWithFallback(ai, sdk, {
+        contents: prompt,
+        preferLowThinking: true,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              currentStage: {
+                type: Type.STRING,
+                description:
+                  'Tóm tắt giai đoạn hiện tại trong 1 dòng (VD: Đã kích hoạt trên Testnet & Testnet2 — Chưa ấn định block Mainnet)',
+              },
+              estimatedMainnetWindow: {
+                type: Type.STRING,
+                description: 'Khung thời gian dự đoán có căn cứ cho Mainnet hardfork FP8',
+              },
+              confidenceLabel: {
+                type: Type.STRING,
+                description: 'Mức độ tự tin ngắn gọn kèm yếu tố phụ thuộc chính',
+              },
+              testnetSummary: {
+                type: Type.STRING,
+                description:
+                  '1-2 câu tóm tắt chính xác thông số kích hoạt testnet/testnet2 và trạng thái mainnet từ release notes',
+              },
+              executiveAnalysisVi: {
+                type: Type.STRING,
+                description:
+                  'Đoạn phân tích chuyên sâu 3-4 câu giải thích cơ sở dự đoán dựa trên tốc độ code của dev pearl-research-labs',
+              },
+              completedMilestones: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '4-5 hạng mục FP8 dev đã merge/release kèm dẫn chứng cụ thể',
+              },
+              remainingBlockers: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '3-4 nút thắt bắt buộc phải xong trước khi ấn định ngày fork Mainnet',
+              },
+              minerPreparationVi: {
+                type: Type.STRING,
+                description: '2-3 câu lời khuyên thiết thực cho thợ đào GPU đang chạy trên Peryn',
+              },
             },
-            estimatedMainnetWindow: {
-              type: Type.STRING,
-              description: 'Khung thời gian dự đoán có căn cứ cho Mainnet hardfork FP8',
-            },
-            confidenceLabel: {
-              type: Type.STRING,
-              description: 'Mức độ tự tin ngắn gọn kèm yếu tố phụ thuộc chính',
-            },
-            testnetSummary: {
-              type: Type.STRING,
-              description:
-                '1-2 câu tóm tắt chính xác thông số kích hoạt testnet/testnet2 và trạng thái mainnet từ release notes',
-            },
-            executiveAnalysisVi: {
-              type: Type.STRING,
-              description:
-                'Đoạn phân tích chuyên sâu 3-4 câu giải thích cơ sở dự đoán dựa trên tốc độ code của dev pearl-research-labs',
-            },
-            completedMilestones: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: '4-5 hạng mục FP8 dev đã merge/release kèm dẫn chứng cụ thể',
-            },
-            remainingBlockers: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: '3-4 nút thắt bắt buộc phải xong trước khi ấn định ngày fork Mainnet',
-            },
-            minerPreparationVi: {
-              type: Type.STRING,
-              description: '2-3 câu lời khuyên thiết thực cho thợ đào GPU đang chạy trên Peryn',
-            },
+            required: [
+              'currentStage',
+              'estimatedMainnetWindow',
+              'confidenceLabel',
+              'testnetSummary',
+              'executiveAnalysisVi',
+              'completedMilestones',
+              'remainingBlockers',
+              'minerPreparationVi',
+            ],
           },
-          required: [
-            'currentStage',
-            'estimatedMainnetWindow',
-            'confidenceLabel',
-            'testnetSummary',
-            'executiveAnalysisVi',
-            'completedMilestones',
-            'remainingBlockers',
-            'minerPreparationVi',
-          ],
+          systemInstruction:
+            'Bạn là kỹ sư giao thức blockchain cấp cao chuyên đọc mã nguồn và commit của Pearl Research Labs. Mọi nhận định về thời điểm Hardfork FP8 phải bám sát 100% bằng chứng commit/release thực tế, không suy diễn vô căn cứ, trình bày bằng tiếng Việt sắc bén, dễ hiểu cho thợ đào.',
         },
-        systemInstruction:
-          'Bạn là kỹ sư giao thức blockchain cấp cao chuyên đọc mã nguồn và commit của Pearl Research Labs. Mọi nhận định về thời điểm Hardfork FP8 phải bám sát 100% bằng chứng commit/release thực tế, không suy diễn vô căn cứ, trình bày bằng tiếng Việt sắc bén, dễ hiểu cho thợ đào.',
-      },
-    });
-    parsed = parseJsonBlock<Fp8ParsedResult>(response.text);
-  } catch (err) {
-    console.warn('[fp8-forecast] Gemini temporarily unavailable, using live GitHub digest parser:', err);
-  }
+      });
+      parsed = parseJsonBlock<Fp8ParsedResult>(response.text);
+    } catch (err) {
+      console.warn('[fp8-forecast] Gemini temporarily unavailable, using live GitHub digest parser:', err);
+    }
 
-  const latestReleaseTitle = digest.evidence.find((e) => e.kind === 'release')?.title || 'v1.6.0';
-  const hasMainnetScheduled =
-    /mainnet activation height:\s*\d+/i.test(digest.releasesText) &&
-    !/mainnet has no activation height/i.test(digest.releasesText);
-  const testnetBlockMatch = digest.releasesText.match(/testnet block\s+(\d[\d,]*)/i);
-  const testnet2BlockMatch = digest.releasesText.match(/testnet2 block\s+(\d[\d,]*)/i);
-  const minerV4Pending = /version 4 support for the miner is planned for a later release/i.test(
-    digest.releasesText
-  );
+    const latestReleaseTitle = digest.evidence.find((e) => e.kind === 'release')?.title || 'v1.6.0';
+    const hasMainnetScheduled =
+      /mainnet activation height:\s*\d+/i.test(digest.releasesText) &&
+      !/mainnet has no activation height/i.test(digest.releasesText);
+    const testnetBlockMatch = digest.releasesText.match(/testnet block\s+(\d[\d,]*)/i);
+    const testnet2BlockMatch = digest.releasesText.match(/testnet2 block\s+(\d[\d,]*)/i);
+    const minerV4Pending = /version 4 support for the miner is planned for a later release/i.test(
+      digest.releasesText
+    );
 
-  const fallbackCompleted: string[] = [
-    `Đã phát hành ${latestReleaseTitle} bổ sung Certificate V4 (FP8), verifier và Python bindings (Fp8Prover/Fp8Verifier) vào node & SPV client.`,
-    `Đã kích hoạt FP8 trên testnet${testnetBlockMatch ? ` (block #${testnetBlockMatch[1]})` : ''} và testnet2${testnet2BlockMatch ? ` (block #${testnet2BlockMatch[1]})` : ''}; đồng bộ xác thực tương thích ngược toàn bộ chuỗi mainnet V1–V3.`,
-    'Tối ưu hóa bộ kiểm chứng Plonky2 một lượt Horner (PR #545) giúp giảm thời gian verify chứng chỉ xuống còn 4.7ms đơn luồng / 1.72ms đa luồng.',
-    'Nâng cấp giao thức P2P lên v3, bổ sung Stratum pool mode (#536) và worker tách tiến trình ZK proving (#535) cho pearl-gateway.',
-  ];
+    const fallbackCompleted: string[] = [
+      `Đã phát hành ${latestReleaseTitle} bổ sung Certificate V4 (FP8), verifier và Python bindings (Fp8Prover/Fp8Verifier) vào node & SPV client.`,
+      `Đã kích hoạt FP8 trên testnet${testnetBlockMatch ? ` (block #${testnetBlockMatch[1]})` : ''} và testnet2${testnet2BlockMatch ? ` (block #${testnet2BlockMatch[1]})` : ''}; đồng bộ xác thực tương thích ngược toàn bộ chuỗi mainnet V1–V3.`,
+      'Tối ưu hóa bộ kiểm chứng Plonky2 một lượt Horner (PR #545) giúp giảm thời gian verify chứng chỉ xuống còn 4.7ms đơn luồng / 1.72ms đa luồng.',
+      'Nâng cấp giao thức P2P lên v3, bổ sung Stratum pool mode (#536) và worker tách tiến trình ZK proving (#535) cho pearl-gateway.',
+    ];
 
-  const fallbackBlockers: string[] = [
-    minerV4Pending
-      ? 'Reference miner (vllm-miner & pearl-gateway) mới chỉ tạo được chứng chỉ V1–V3; dev xác nhận hỗ trợ V4 sẽ có trong một bản phát hành sau.'
-      : 'Hoàn thiện và kiểm thử ổn định bộ tạo chứng chỉ V4 trên các phần mềm đào GPU phổ biến (N7Miner, pearl-miner, GlintMiner).',
-    'Chưa có bản phát hành ấn định chiều cao block kích hoạt Mainnet (Mainnet hiện vẫn từ chối block V4 trước bước xác thực).',
-    'Các pool đào (như Peryn) và miner bên thứ 3 cần tích hợp trường requiredcertversion: 4 & ancestorheaders từ getblocktemplate và nâng cấp đồng loạt trước giờ G.',
-  ];
+    const fallbackBlockers: string[] = [
+      minerV4Pending
+        ? 'Reference miner (vllm-miner & pearl-gateway) mới chỉ tạo được chứng chỉ V1–V3; dev xác nhận hỗ trợ V4 sẽ có trong một bản phát hành sau.'
+        : 'Hoàn thiện và kiểm thử ổn định bộ tạo chứng chỉ V4 trên các phần mềm đào GPU phổ biến (N7Miner, pearl-miner, GlintMiner).',
+      'Chưa có bản phát hành ấn định chiều cao block kích hoạt Mainnet (Mainnet hiện vẫn từ chối block V4 trước bước xác thực).',
+      'Các pool đào (như Peryn) và miner bên thứ 3 cần tích hợp trường requiredcertversion: 4 & ancestorheaders từ getblocktemplate và nâng cấp đồng loạt trước giờ G.',
+    ];
 
-  const forecast: Fp8ForkForecast = {
-    updatedAt: new Date().toISOString(),
-    currentStage:
-      parsed?.currentStage ||
-      (hasMainnetScheduled
-        ? 'Đã công bố mốc block kích hoạt FP8 trên Mainnet'
-        : `FP8 (V4) đã chạy trên Testnet & Testnet2 (${latestReleaseTitle}) — Chưa ấn định block Mainnet`),
-    estimatedMainnetWindow:
-      parsed?.estimatedMainnetWindow ||
-      'Dự kiến cuối tháng 12/2026 – giữa tháng 01/2027 (sau khi phát hành bản Miner V4)',
-    confidenceLabel:
-      parsed?.confidenceLabel || 'Trung bình · Phụ thuộc trực tiếp vào bản phát hành Miner V4',
-    mainnetHeight,
-    testnetSummary:
-      parsed?.testnetSummary ||
-      `Theo ghi chú ${latestReleaseTitle}, FP8 (Certificate V4) đã kích hoạt tại testnet block ${testnetBlockMatch?.[1] || '67,415'} và testnet2 block ${testnet2BlockMatch?.[1] || '150,283'}. Mainnet hiện chưa có chiều cao block kích hoạt và vẫn giữ nguyên luật đồng thuận V1–V3.`,
-    executiveAnalysisVi:
-      parsed?.executiveAnalysisVi ||
-      `Đội ngũ pearl-research-labs vừa hoàn tất phần lõi đồng thuận, tối ưu verifier Plonky2 và kích hoạt FP8 trên cả hai mạng thử nghiệm trong ${latestReleaseTitle}. Tuy nhiên dev nêu rõ bộ miner tham chiếu (vllm-miner và pearl-gateway) chưa tạo được chứng chỉ V4 và sẽ ra mắt ở bản phát hành sau. Với nhịp độ merge ~1–2 tuần/bản cùng thời gian cho các pool như Peryn và N7Miner/pearl-miner cập nhật, mốc khả dĩ nhất để Mainnet fork lên FP8 là sau bản Miner V4 khoảng 3–6 tuần.`,
-    completedMilestones:
-      Array.isArray(parsed?.completedMilestones) && parsed.completedMilestones.length > 0
-        ? parsed.completedMilestones.slice(0, 6).map(String)
-        : fallbackCompleted,
-    remainingBlockers:
-      Array.isArray(parsed?.remainingBlockers) && parsed.remainingBlockers.length > 0
-        ? parsed.remainingBlockers.slice(0, 5).map(String)
-        : fallbackBlockers,
-    minerPreparationVi:
-      parsed?.minerPreparationVi ||
-      'Hiện tại dàn đào trên Peryn vẫn vận hành bình thường theo luật V1–V3 và chưa cần đổi cấu hình gấp. Bạn nên theo dõi sát bản release tiếp theo của pearl-research-labs bổ sung Miner V4, đồng thời kiểm tra khả năng hỗ trợ tính toán FP8 phần cứng của dàn GPU (RTX 40/50 series có lợi thế lớn) và cập nhật sớm N7Miner/pearl-miner ngay khi dev công bố chiều cao block Mainnet.',
-    evidence: digest.evidence,
-  };
+    const forecast: Fp8ForkForecast = {
+      updatedAt: new Date().toISOString(),
+      currentStage:
+        parsed?.currentStage ||
+        (hasMainnetScheduled
+          ? 'Đã công bố mốc block kích hoạt FP8 trên Mainnet'
+          : `FP8 (V4) đã chạy trên Testnet & Testnet2 (${latestReleaseTitle}) — Chưa ấn định block Mainnet`),
+      estimatedMainnetWindow:
+        parsed?.estimatedMainnetWindow ||
+        'Dự kiến cuối tháng 12/2026 – giữa tháng 01/2027 (sau khi phát hành bản Miner V4)',
+      confidenceLabel:
+        parsed?.confidenceLabel || 'Trung bình · Phụ thuộc trực tiếp vào bản phát hành Miner V4',
+      mainnetHeight,
+      testnetSummary:
+        parsed?.testnetSummary ||
+        `Theo ghi chú ${latestReleaseTitle}, FP8 (Certificate V4) đã kích hoạt tại testnet block ${testnetBlockMatch?.[1] || '67,415'} và testnet2 block ${testnet2BlockMatch?.[1] || '150,283'}. Mainnet hiện chưa có chiều cao block kích hoạt và vẫn giữ nguyên luật đồng thuận V1–V3.`,
+      executiveAnalysisVi:
+        parsed?.executiveAnalysisVi ||
+        `Đội ngũ pearl-research-labs vừa hoàn tất phần lõi đồng thuận, tối ưu verifier Plonky2 và kích hoạt FP8 trên cả hai mạng thử nghiệm trong ${latestReleaseTitle}. Tuy nhiên dev nêu rõ bộ miner tham chiếu (vllm-miner và pearl-gateway) chưa tạo được chứng chỉ V4 và sẽ ra mắt ở bản phát hành sau. Với nhịp độ merge ~1–2 tuần/bản cùng thời gian cho các pool như Peryn và N7Miner/pearl-miner cập nhật, mốc khả dĩ nhất để Mainnet fork lên FP8 là sau bản Miner V4 khoảng 3–6 tuần.`,
+      completedMilestones:
+        Array.isArray(parsed?.completedMilestones) && parsed.completedMilestones.length > 0
+          ? parsed.completedMilestones.slice(0, 6).map(String)
+          : fallbackCompleted,
+      remainingBlockers:
+        Array.isArray(parsed?.remainingBlockers) && parsed.remainingBlockers.length > 0
+          ? parsed.remainingBlockers.slice(0, 5).map(String)
+          : fallbackBlockers,
+      minerPreparationVi:
+        parsed?.minerPreparationVi ||
+        'Hiện tại dàn đào trên Peryn vẫn vận hành bình thường theo luật V1–V3 và chưa cần đổi cấu hình gấp. Bạn nên theo dõi sát bản release tiếp theo của pearl-research-labs bổ sung Miner V4, đồng thời kiểm tra khả năng hỗ trợ tính toán FP8 phần cứng của dàn GPU (RTX 40/50 series có lợi thế lớn) và cập nhật sớm N7Miner/pearl-miner ngay khi dev công bố chiều cao block Mainnet.',
+      evidence: digest.evidence,
+    };
 
-  fp8Cache = { data: forecast, fetchedAt: Date.now() };
-  return forecast;
+    fp8Cache = { data: forecast, fetchedAt: Date.now() };
+    return forecast;
   })();
 
   if (!forceRefresh) inFlightFp8 = job;
@@ -626,26 +774,24 @@ Yêu cầu phân tích:
   }
 }
 
-export async function chatWithPearlAgent(
+function buildChatPayload(
   userMessage: string,
   history: Array<{ role: 'user' | 'assistant'; content: string }>,
   liveContextSummary: string
-): Promise<{ reply: string; sources: GroundingSource[] }> {
-  const { ai, sdk } = await getGeminiContext();
-
+) {
   // Build strictly alternating user -> model turns so Gemini never rejects malformed history
   const sanitizedHistory: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-  for (const m of history.slice(-12)) {
+  for (const m of history.slice(-14)) {
     if (!m || typeof m.content !== 'string' || !m.content.trim()) continue;
     const role: 'user' | 'model' = m.role === 'assistant' ? 'model' : 'user';
     if (sanitizedHistory.length === 0 && role === 'model') continue;
     const prev = sanitizedHistory[sanitizedHistory.length - 1];
     if (prev && prev.role === role) {
-      prev.parts[0].text = `${prev.parts[0].text}\n${m.content.trim()}`.slice(0, 1500);
+      prev.parts[0].text = `${prev.parts[0].text}\n${m.content.trim()}`.slice(0, 2000);
     } else {
       sanitizedHistory.push({
         role,
-        parts: [{ text: m.content.trim().slice(0, 1500) }],
+        parts: [{ text: m.content.trim().slice(0, 2000) }],
       });
     }
   }
@@ -653,46 +799,140 @@ export async function chatWithPearlAgent(
     sanitizedHistory.pop();
   }
 
-  const contextBlock = liveContextSummary.trim()
-    ? `Dữ liệu thực tế hệ thống vừa quét (Peryn + Gate.io Spot/P2P + GitHub Team Pearl + Clore/Vast 4x 5070 Ti + X):\n${liveContextSummary.slice(0, 3200)}\n\n`
+  const nowIso = new Date().toISOString();
+  const contextSection = liveContextSummary.trim()
+    ? `\n\nDỮ LIỆU TRỰC TIẾP HỆ THỐNG VỪA QUÉT (tính đến ${nowIso}):\n${liveContextSummary.slice(0, 3600)}`
     : '';
+
+  const systemInstruction =
+    'Bạn là Pearl Pulse AI Agent — chuyên gia theo dõi coin Pearl (PRL, Proof-of-Useful-Work / PearlHash) cho thợ đào Việt Nam. ' +
+    'Dựa trực tiếp vào dữ liệu thực tế vừa quét được cung cấp bên dưới để trả lời chính xác, thực chiến bằng tiếng Việt rõ ràng. ' +
+    'Bạn có thể dùng định dạng Markdown (tiêu đề, in đậm, gạch đầu dòng, bảng so sánh, khối lệnh) để trình bày dễ đọc. ' +
+    'Nếu thông tin nằm ngoài dữ liệu hiện có, hãy nêu rõ phạm vi để tránh đoán mò. Luôn lưu ý an toàn ví và xác minh checksum khi cập nhật phần mềm miner.' +
+    contextSection;
 
   const contents = [
     ...sanitizedHistory,
     {
       role: 'user' as const,
-      parts: [
-        {
-          text: `${contextBlock}Câu hỏi của thợ đào:\n${userMessage.slice(0, 2000)}`,
-        },
-      ],
+      parts: [{ text: userMessage.slice(0, 2500) }],
     },
   ];
 
-  const response = await generateContentWithRetry(
-    ai,
-    {
-      model: MODEL_NAME,
-      contents,
-      config: {
-        thinkingConfig: { thinkingLevel: sdk.ThinkingLevel.LOW },
-        systemInstruction:
-          'Bạn là Pearl Pulse AI Agent — chuyên gia theo dõi coin Pearl (PRL, Proof-of-Useful-Work / PearlHash) cho thợ đào Việt Nam. Dựa trực tiếp vào dữ liệu thực tế vừa quét được cung cấp trong ngữ cảnh để trả lời chính xác, thực chiến bằng tiếng Việt. Nếu thông tin ngoài dữ liệu hiện có, hãy nêu rõ phạm vi để tránh đoán mò. Luôn lưu ý an toàn ví và xác minh checksum khi cập nhật phần mềm miner.',
-      },
-    },
-    2,
-    true
+  return { contents, systemInstruction };
+}
+
+export async function chatWithPearlAgent(
+  userMessage: string,
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  liveContextSummary: string,
+  options: { apiKey?: string; model?: string } = {}
+): Promise<{ reply: string; modelUsed: string; sources: GroundingSource[] }> {
+  const { ai, sdk } = await getGeminiContext(options.apiKey);
+  const { contents, systemInstruction } = buildChatPayload(
+    userMessage,
+    history,
+    liveContextSummary
   );
+
+  const { response, modelUsed } = await generateContentWithFallback(ai, sdk, {
+    contents,
+    requestedModel: options.model,
+    preferLowThinking: true,
+    config: { systemInstruction },
+  });
 
   return {
     reply:
       response.text?.trim() ||
       'Xin lỗi, Agent chưa nhận được phản hồi đầy đủ. Bạn hãy thử đặt lại câu hỏi.',
-    sources: [
-      { title: 'Gate.io Spot — PEARL/USDT', url: 'https://www.gate.com/trade/PEARL_USDT' },
-      { title: 'Gate.io P2P — USDT/VND', url: 'https://www.gate.com/p2p/sell/USDT-VND' },
-      { title: 'GitHub pearl-research-labs/pearl', url: 'https://github.com/pearl-research-labs/pearl' },
-      { title: 'X chính thức (@prlnet)', url: 'https://x.com/prlnet' },
-    ],
+    modelUsed,
+    sources: DEFAULT_CHAT_SOURCES,
   };
+}
+
+export async function streamChatWithPearlAgent(
+  userMessage: string,
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  liveContextSummary: string,
+  options: {
+    apiKey?: string;
+    model?: string;
+    signal?: AbortSignal;
+    onChunk: (delta: string) => void;
+  }
+): Promise<{ reply: string; modelUsed: string; sources: GroundingSource[]; aborted: boolean }> {
+  const { ai, sdk } = await getGeminiContext(options.apiKey);
+  const { contents, systemInstruction } = buildChatPayload(
+    userMessage,
+    history,
+    liveContextSummary
+  );
+  const candidates = resolveCandidateModels(options.model);
+  let lastErr: unknown;
+
+  for (const model of candidates) {
+    if (options.signal?.aborted) {
+      return { reply: '', modelUsed: model, sources: DEFAULT_CHAT_SOURCES, aborted: true };
+    }
+
+    let emittedAny = false;
+    let fullText = '';
+    const modelConfig = buildModelConfig(model, { systemInstruction }, sdk, true);
+
+    try {
+      const stream = await ai.models.generateContentStream({
+        model,
+        contents,
+        config: modelConfig,
+      });
+
+      for await (const chunk of stream) {
+        if (options.signal?.aborted) {
+          return {
+            reply: fullText.trim(),
+            modelUsed: model,
+            sources: DEFAULT_CHAT_SOURCES,
+            aborted: true,
+          };
+        }
+        const delta = chunk.text || '';
+        if (delta) {
+          emittedAny = true;
+          fullText += delta;
+          options.onChunk(delta);
+        }
+      }
+
+      if (fullText.trim()) {
+        return {
+          reply: fullText.trim(),
+          modelUsed: model,
+          sources: DEFAULT_CHAT_SOURCES,
+          aborted: false,
+        };
+      }
+      // Empty stream — try next fallback if available
+      lastErr = new Error('Model không trả về nội dung.');
+    } catch (err) {
+      lastErr = err;
+      if (options.signal?.aborted) {
+        return {
+          reply: fullText.trim(),
+          modelUsed: model,
+          sources: DEFAULT_CHAT_SOURCES,
+          aborted: true,
+        };
+      }
+      // If partial text already streamed to the user, don't restart mid-sentence with another model
+      if (emittedAny) {
+        throw err;
+      }
+      if (isInvalidApiKeyError(err) || !shouldTryFallbackModel(err)) {
+        break;
+      }
+    }
+  }
+
+  throw lastErr;
 }
