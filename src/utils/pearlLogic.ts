@@ -312,10 +312,13 @@ export function formatApiErrorVi(err: unknown, fallback: string): string {
   if (!raw) return fallback;
   const upper = raw.toUpperCase();
   if (upper.includes('RESOURCE_EXHAUSTED') || upper.includes('"CODE":429') || upper.includes('429')) {
-    return 'AI Agent tạm chạm giới hạn lượt gọi API. Vui lòng thử lại sau ít phút hoặc kiểm tra hạn mức API key trong Settings > Secrets.';
+    return 'AI Agent tạm chạm giới hạn lượt gọi API. Vui lòng thử lại sau ít phút hoặc đổi Model / API Key trong mục "Cài đặt AI".';
   }
-  if (upper.includes('API_KEY_INVALID') || upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
-    return 'Khóa Gemini API chưa hợp lệ hoặc chưa được cấp quyền. Vui lòng kiểm tra trong Settings > Secrets.';
+  if (upper.includes('API_KEY_INVALID') || upper.includes('API KEY NOT VALID') || upper.includes('INVALID API KEY')) {
+    return 'Khóa GEMINI_API_KEY chưa hợp lệ. Hãy kiểm tra lại mã bắt đầu bằng AIza... (không dấu ngoặc kép/khoảng trắng) trong "Cài đặt AI", file .env.local hoặc Render Environment.';
+  }
+  if (upper.includes('PERMISSION_DENIED') || upper.includes('403')) {
+    return 'Khóa Gemini API chưa được cấp quyền hoặc bị hạn chế với model này. Hãy thử đổi Model trong "Cài đặt AI" hoặc tạo khóa mới tại aistudio.google.com/apikey.';
   }
   if (upper.includes('UNAVAILABLE') || upper.includes('OVERLOADED') || upper.includes('"CODE":503')) {
     return 'Máy chủ AI Gemini đang quá tải tạm thời. Hệ thống sẽ tự động thử lại ở chu kỳ tiếp theo.';
