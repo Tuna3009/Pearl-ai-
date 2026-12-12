@@ -7,8 +7,10 @@ import {
   computeMedianRate,
   computePollBackoffMs,
   convertPrlToVndViaP2p,
+  createFp8ScenarioAEntries,
   DEFAULT_PEARL_REPOS,
   DEFAULT_PERYN_ADDRESS,
+  DEFAULT_ROI_PLANNER_CONFIG,
   estimatePerynDailyPrl,
   evaluatePriceAlerts,
   extractMatchedPearlKeywords,
@@ -25,6 +27,7 @@ import {
   parseVastBundles5070Ti,
   sanitizeCachedSnapshot,
   sanitizeExternalUrl,
+  simulateSixMonthRoiPlan,
   summarizeGithubSentiments,
   validateGithubRepoSlug,
   validatePearlAddress,
@@ -461,4 +464,37 @@ test('computePollBackoffMs scales polling intervals smoothly on failures and cap
   assert.equal(computePollBackoffMs(6000, 5, 30_000), 30_000);
   assert.equal(computePollBackoffMs(6000, 99, 30_000), 30_000);
   assert.equal(computePollBackoffMs(6000, -3, 30_000), 6000);
+});
+
+test('simulateSixMonthRoiPlan computes live-price 6-month break-even and FP8 rolling compounding accurately', () => {
+  // Live price mode (1185 TH/s, 1338W, $1.495, 26500 VND, 3800 VND/kWh, cash-only)
+  const liveCash = simulateSixMonthRoiPlan(
+    { ...DEFAULT_ROI_PLANNER_CONFIG, stopRule: '0' },
+    1.495,
+    26500
+  );
+  assert.equal(liveCash.startHashTh, 1185);
+  assert.equal(liveCash.startWatts, 1338);
+  assert.equal(liveCash.rows.length, 6);
+  assert.equal(liveCash.addedCards, 0);
+  assert.ok(liveCash.rows[0].netProfitVnd > 9_400_000 && liveCash.rows[0].netProfitVnd < 9_550_000);
+  assert.ok(liveCash.elecBreakEvenPriceUsd > 0.40 && liveCash.elecBreakEvenPriceUsd < 0.44);
+
+  // FP8 Scenario A unlimited daily rolling
+  const fp8 = simulateSixMonthRoiPlan(
+    {
+      ...DEFAULT_ROI_PLANNER_CONFIG,
+      stopRule: '99',
+      compoundingMode: 'daily',
+      months: createFp8ScenarioAEntries().map((m) =>
+        m.month === 6 ? { ...m, useLivePrice: false, customPriceUsd: 2.2 } : m
+      ),
+    },
+    1.495,
+    26500
+  );
+  assert.equal(fp8.endCardCount, 30);
+  assert.equal(fp8.addedCards, 23);
+  assert.equal(fp8.totalWifeVnd, 92_000_000);
+  assert.ok(fp8.minPriceForWifeUsd > 0.85 && fp8.minPriceForWifeUsd < 0.90);
 });

@@ -17,6 +17,10 @@ import type {
   PriceAlertRule,
   RentalComparisonOption,
   RentalPlatformSummary,
+  RoiPlannerConfig,
+  SixMonthScenarioEntry,
+  SixMonthSimRow,
+  SixMonthSimSummary,
   XNewsFeedResponse,
   XNewsItem,
 } from '../types/pearl';
@@ -1347,6 +1351,363 @@ export function computePollBackoffMs(
   if (failures === 0) return safeBase;
   const multiplier = Math.min(8, Math.pow(1.6, Math.min(failures, 6)));
   return Math.min(safeMax, Math.round(safeBase * multiplier));
+}
+
+export const DEFAULT_ROI_BASE_PRL_PER_TH_DAY = 0.9419 / 101;
+
+export function createLiveSixMonthEntries(): SixMonthScenarioEntry[] {
+  return [1, 2, 3, 4, 5, 6].map((month) => ({
+    month,
+    networkPct: 100,
+    customPriceUsd: 1.495,
+    useLivePrice: true,
+  }));
+}
+
+export function createFp8ScenarioAEntries(): SixMonthScenarioEntry[] {
+  return [
+    { month: 1, networkPct: 35, customPriceUsd: 4.0, useLivePrice: false },
+    { month: 2, networkPct: 50, customPriceUsd: 3.8, useLivePrice: false },
+    { month: 3, networkPct: 65, customPriceUsd: 3.5, useLivePrice: false },
+    { month: 4, networkPct: 80, customPriceUsd: 3.0, useLivePrice: false },
+    { month: 5, networkPct: 95, customPriceUsd: 2.5, useLivePrice: false },
+    { month: 6, networkPct: 100, customPriceUsd: 2.2, useLivePrice: true },
+  ];
+}
+
+export function createFp8SuperWaveEntries(): SixMonthScenarioEntry[] {
+  return [
+    { month: 1, networkPct: 30, customPriceUsd: 4.0, useLivePrice: false },
+    { month: 2, networkPct: 35, customPriceUsd: 4.0, useLivePrice: false },
+    { month: 3, networkPct: 45, customPriceUsd: 3.8, useLivePrice: false },
+    { month: 4, networkPct: 60, customPriceUsd: 3.2, useLivePrice: false },
+    { month: 5, networkPct: 80, customPriceUsd: 2.6, useLivePrice: false },
+    { month: 6, networkPct: 100, customPriceUsd: 2.2, useLivePrice: true },
+  ];
+}
+
+export const DEFAULT_ROI_PLANNER_CONFIG: RoiPlannerConfig = {
+  initialCapitalMillionVnd: 150,
+  electricityVndPerKwh: 3800,
+  systemWatts: 138,
+  basePrlPerThDay: DEFAULT_ROI_BASE_PRL_PER_TH_DAY,
+  usePerynLiveRate: false,
+  gpus: [
+    { id: '5070ti', name: 'RTX 5070 Ti (16GB)', qty: 4, hashTh: 220.5, watts: 225, priceMillionVnd: 34 },
+    { id: '5060ti', name: 'RTX 5060 Ti (8GB)', qty: 3, hashTh: 101, watts: 100, priceMillionVnd: 15 },
+    { id: 'custom', name: 'Card mở rộng (tùy chọn)', qty: 0, hashTh: 240, watts: 220, priceMillionVnd: 42 },
+  ],
+  compoundingMode: 'daily',
+  stopRule: '99',
+  wifeM1M2MillionVnd: 20,
+  wifeM3PlusMillionVnd: 13,
+  reinvestCardPriceMillionVnd: 16,
+  reinvestCardHashTh: 101,
+  reinvestCardWatts: 95,
+  extraRigCostMillionVnd: 0,
+  extraRigSlots: 6,
+  extraRigWatts: 0,
+  months: createLiveSixMonthEntries(),
+};
+
+/**
+ * Simulates 6-month break-even & rolling GPU compounding plan using live Gate.io PRL price
+ * (for months with useLivePrice=true) and live P2P USDT/VND exchange rate.
+ */
+export function simulateSixMonthRoiPlan(
+  config: RoiPlannerConfig,
+  livePriceUsd: number,
+  usdToVnd: number,
+  livePrlPerThDay?: number | null
+): SixMonthSimSummary {
+  const safeLivePrice = Number.isFinite(livePriceUsd) && livePriceUsd > 0 ? livePriceUsd : 1.495;
+  const safeFx = Number.isFinite(usdToVnd) && usdToVnd > 0 ? usdToVnd : 26500;
+  const safeElec =
+    Number.isFinite(config.electricityVndPerKwh) && config.electricityVndPerKwh >= 0
+      ? config.electricityVndPerKwh
+      : 3800;
+  const safeRate =
+    config.usePerynLiveRate &&
+    livePrlPerThDay !== null &&
+    livePrlPerThDay !== undefined &&
+    Number.isFinite(livePrlPerThDay) &&
+    livePrlPerThDay > 0
+      ? livePrlPerThDay
+      : Number.isFinite(config.basePrlPerThDay) && config.basePrlPerThDay > 0
+        ? config.basePrlPerThDay
+        : DEFAULT_ROI_BASE_PRL_PER_TH_DAY;
+
+  let startCardCount = 0;
+  let startHashTh = 0;
+  let startGpuWatts = 0;
+  for (const g of config.gpus) {
+    const q = Math.max(0, Math.floor(Number.isFinite(g.qty) ? g.qty : 0));
+    const h = Math.max(0, Number.isFinite(g.hashTh) ? g.hashTh : 0);
+    const w = Math.max(0, Number.isFinite(g.watts) ? g.watts : 0);
+    startCardCount += q;
+    startHashTh += q * h;
+    startGpuWatts += q * w;
+  }
+
+  const sysW = Math.max(0, Number.isFinite(config.systemWatts) ? config.systemWatts : 0);
+  const startWatts = startHashTh > 0 ? startGpuWatts + sysW : 0;
+
+  let hash = startHashTh;
+  let watts = startWatts;
+  let addedCards = 0;
+  let addedRigs = 0;
+  let freeSlots = 0;
+  let fund = 0;
+  let totalWifeVnd = 0;
+
+  const initialCapitalVnd = Math.max(
+    0,
+    (Number.isFinite(config.initialCapitalMillionVnd) ? config.initialCapitalMillionVnd : 150) * 1e6
+  );
+  const cardPriceVnd = Math.max(
+    0,
+    (Number.isFinite(config.reinvestCardPriceMillionVnd) ? config.reinvestCardPriceMillionVnd : 16) * 1e6
+  );
+  const cardHashTh = Math.max(0, Number.isFinite(config.reinvestCardHashTh) ? config.reinvestCardHashTh : 101);
+  const cardWatts = Math.max(0, Number.isFinite(config.reinvestCardWatts) ? config.reinvestCardWatts : 95);
+  const rigCostVnd = Math.max(
+    0,
+    (Number.isFinite(config.extraRigCostMillionVnd) ? config.extraRigCostMillionVnd : 0) * 1e6
+  );
+  const rigSlots = Math.max(1, Math.floor(Number.isFinite(config.extraRigSlots) ? config.extraRigSlots : 6));
+  const rigSysWatts = Math.max(0, Number.isFinite(config.extraRigWatts) ? config.extraRigWatts : 0);
+  const stopMonthNum = config.stopRule === '0' ? 0 : Number.parseInt(config.stopRule, 10) || 99;
+
+  const rows: SixMonthSimRow[] = [];
+  let cashBreakEvenMonth: number | null = null;
+  let totalValueBreakEvenMonth: number | null = null;
+
+  for (const entry of config.months) {
+    const netRatio = Math.max(0.05, (Number.isFinite(entry.networkPct) && entry.networkPct > 0 ? entry.networkPct : 100) / 100);
+    const effectivePriceUsd = entry.useLivePrice
+      ? safeLivePrice
+      : Number.isFinite(entry.customPriceUsd) && entry.customPriceUsd > 0
+        ? entry.customPriceUsd
+        : safeLivePrice;
+    const wifeTargetVnd = Math.max(
+      0,
+      (entry.month <= 2 ? config.wifeM1M2MillionVnd : config.wifeM3PlusMillionVnd) * 1e6
+    );
+
+    let mPearl = 0;
+    let mRev = 0;
+    let mKwh = 0;
+    let mElec = 0;
+    let mWife = 0;
+    let mCards = 0;
+    let mRigs = 0;
+    const buyEvents: string[] = [];
+
+    const canBuyThisMonth = stopMonthNum > 0 && entry.month < stopMonthNum && cardPriceVnd > 0;
+
+    if (config.compoundingMode === 'daily') {
+      let wifeLeft = wifeTargetVnd;
+      for (let d = 1; d <= 30; d += 1) {
+        const pDay = (hash * safeRate) / netRatio;
+        const rDay = pDay * effectivePriceUsd * safeFx;
+        const kwhDay = (watts * 24) / 1000;
+        const eDay = kwhDay * safeElec;
+        const nDay = rDay - eDay;
+
+        mPearl += pDay;
+        mRev += rDay;
+        mKwh += kwhDay;
+        mElec += eDay;
+
+        let avail = nDay;
+        if (wifeLeft > 0 && avail > 0) {
+          const take = Math.min(wifeLeft, avail);
+          wifeLeft -= take;
+          mWife += take;
+          totalWifeVnd += take;
+          avail -= take;
+        }
+        fund += avail;
+
+        let guard = 0;
+        while (canBuyThisMonth && guard < 50) {
+          guard += 1;
+          if (rigCostVnd === 0 && fund >= cardPriceVnd) {
+            fund -= cardPriceVnd;
+            addedCards += 1;
+            mCards += 1;
+            hash += cardHashTh;
+            watts += cardWatts;
+            buyEvents.push(`N${d}:+1c`);
+          } else if (rigCostVnd > 0 && freeSlots > 0 && fund >= cardPriceVnd) {
+            fund -= cardPriceVnd;
+            freeSlots -= 1;
+            addedCards += 1;
+            mCards += 1;
+            hash += cardHashTh;
+            watts += cardWatts;
+            buyEvents.push(`N${d}:+1c`);
+          } else if (rigCostVnd > 0 && freeSlots === 0 && fund >= rigCostVnd + cardPriceVnd) {
+            fund -= rigCostVnd + cardPriceVnd;
+            addedRigs += 1;
+            mRigs += 1;
+            freeSlots = Math.max(0, rigSlots - 1);
+            addedCards += 1;
+            mCards += 1;
+            hash += cardHashTh;
+            watts += rigSysWatts + cardWatts;
+            buyEvents.push(`N${d}:Rig#${addedRigs + 1}+1c`);
+          } else {
+            break;
+          }
+        }
+      }
+    } else {
+      mPearl = ((hash * safeRate) / netRatio) * 30;
+      mRev = mPearl * effectivePriceUsd * safeFx;
+      mKwh = (watts * 24 * 30) / 1000;
+      mElec = mKwh * safeElec;
+      const mNet = mRev - mElec;
+      const take = Math.min(wifeTargetVnd, Math.max(0, mNet));
+      mWife = take;
+      totalWifeVnd += take;
+      fund += mNet - take;
+
+      let guard = 0;
+      while (canBuyThisMonth && guard < 50) {
+        guard += 1;
+        if (rigCostVnd === 0 && fund >= cardPriceVnd) {
+          fund -= cardPriceVnd;
+          addedCards += 1;
+          mCards += 1;
+          hash += cardHashTh;
+          watts += cardWatts;
+        } else if (rigCostVnd > 0 && freeSlots > 0 && fund >= cardPriceVnd) {
+          fund -= cardPriceVnd;
+          freeSlots -= 1;
+          addedCards += 1;
+          mCards += 1;
+          hash += cardHashTh;
+          watts += cardWatts;
+        } else if (rigCostVnd > 0 && freeSlots === 0 && fund >= rigCostVnd + cardPriceVnd) {
+          fund -= rigCostVnd + cardPriceVnd;
+          addedRigs += 1;
+          mRigs += 1;
+          freeSlots = Math.max(0, rigSlots - 1);
+          addedCards += 1;
+          mCards += 1;
+          hash += cardHashTh;
+          watts += rigSysWatts + cardWatts;
+        } else {
+          break;
+        }
+      }
+      if (mCards > 0 || mRigs > 0) {
+        buyEvents.push(`${mRigs > 0 ? `+${mRigs} Rig, ` : ''}+${mCards} card`);
+      }
+    }
+
+    const mNet = mRev - mElec;
+    const hwVal = addedCards * cardPriceVnd + addedRigs * rigCostVnd;
+    const cumCashOut = totalWifeVnd + fund;
+    const cumTotalVal = cumCashOut + hwVal;
+
+    if (cashBreakEvenMonth === null && initialCapitalVnd > 0 && cumCashOut >= initialCapitalVnd) {
+      cashBreakEvenMonth = entry.month;
+    }
+    if (totalValueBreakEvenMonth === null && initialCapitalVnd > 0 && cumTotalVal >= initialCapitalVnd) {
+      totalValueBreakEvenMonth = entry.month;
+    }
+
+    rows.push({
+      month: entry.month,
+      networkPct: entry.networkPct,
+      effectivePriceUsd,
+      usedLivePrice: entry.useLivePrice,
+      pearlMined: mPearl,
+      revenueVnd: mRev,
+      powerKwh: mKwh,
+      powerCostVnd: mElec,
+      netProfitVnd: mNet,
+      wifeWithdrawnVnd: mWife,
+      cardsBought: mCards,
+      rigsBought: mRigs,
+      buyEvents,
+      endCardCount: startCardCount + addedCards,
+      endHashTh: hash,
+      endWatts: watts,
+      cashReserveVnd: fund,
+      cumulativeCashOutVnd: cumCashOut,
+      cumulativeTotalValueVnd: cumTotalVal,
+      roiRecoveredPercent: initialCapitalVnd > 0 ? (cumTotalVal / initialCapitalVnd) * 100 : 0,
+    });
+  }
+
+  const totalCashReceivedVnd = totalWifeVnd + fund;
+  const addedHardwareValueVnd = addedCards * cardPriceVnd + addedRigs * rigCostVnd;
+  const totalCreatedValueVnd = totalCashReceivedVnd + addedHardwareValueVnd;
+
+  // Post-6-month steady-state at 100% network & CURRENT LIVE PEARL PRICE
+  const steadyMonthlyPearl = hash * safeRate * 30;
+  const steadyMonthlyPowerKwh = (watts * 24 * 30) / 1000;
+  const steadyMonthlyPowerVnd = steadyMonthlyPowerKwh * safeElec;
+  const steadyMonthlyRevenueLiveVnd = steadyMonthlyPearl * safeLivePrice * safeFx;
+  const steadyMonthlyNetLiveVnd = steadyMonthlyRevenueLiveVnd - steadyMonthlyPowerVnd;
+
+  const ongoingWifeVnd = Math.max(0, config.wifeM3PlusMillionVnd * 1e6);
+  const elecBreakEvenPriceUsd =
+    steadyMonthlyPearl > 0 ? steadyMonthlyPowerVnd / safeFx / steadyMonthlyPearl : 0;
+  const minPriceForWifeUsd =
+    steadyMonthlyPearl > 0
+      ? (steadyMonthlyPowerVnd + ongoingWifeVnd) / safeFx / steadyMonthlyPearl
+      : 0;
+
+  let estimatedMonthsToBreakEvenCash: number | null = null;
+  if (initialCapitalVnd <= 0) {
+    estimatedMonthsToBreakEvenCash = 0;
+  } else if (totalCashReceivedVnd >= initialCapitalVnd) {
+    // Interpolate exact month within the 6-month window
+    let prevCash = 0;
+    for (const r of rows) {
+      if (r.cumulativeCashOutVnd >= initialCapitalVnd) {
+        const gain = r.cumulativeCashOutVnd - prevCash;
+        const frac = gain > 0 ? (initialCapitalVnd - prevCash) / gain : 1;
+        estimatedMonthsToBreakEvenCash = r.month - 1 + Math.max(0, Math.min(1, frac));
+        break;
+      }
+      prevCash = r.cumulativeCashOutVnd;
+    }
+  } else if (steadyMonthlyNetLiveVnd > 0) {
+    const remaining = initialCapitalVnd - totalCashReceivedVnd;
+    estimatedMonthsToBreakEvenCash = rows.length + remaining / steadyMonthlyNetLiveVnd;
+  }
+
+  return {
+    rows,
+    startCardCount,
+    startHashTh,
+    startWatts,
+    endCardCount: startCardCount + addedCards,
+    addedCards,
+    addedRigs,
+    endHashTh: hash,
+    endWatts: watts,
+    totalWifeVnd,
+    endCashReserveVnd: fund,
+    totalCashReceivedVnd,
+    addedHardwareValueVnd,
+    totalCreatedValueVnd,
+    initialCapitalVnd,
+    cashBreakEvenMonth,
+    totalValueBreakEvenMonth,
+    steadyMonthlyPowerKwh,
+    steadyMonthlyPowerVnd,
+    steadyMonthlyRevenueLiveVnd,
+    steadyMonthlyNetLiveVnd,
+    minPriceForWifeUsd,
+    elecBreakEvenPriceUsd,
+    estimatedMonthsToBreakEvenCash,
+  };
 }
 
 
