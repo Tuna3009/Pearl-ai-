@@ -10,6 +10,7 @@ import {
   Play,
   RefreshCw,
   Server,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import {
@@ -53,6 +54,9 @@ const GithubSection = lazyWithRetry(() =>
 const NewsSection = lazyWithRetry(() =>
   import('./components/NewsSection').then((m) => ({ default: m.NewsSection }))
 );
+const RoiInvestmentSection = lazyWithRetry(() =>
+  import('./components/RoiInvestmentSection').then((m) => ({ default: m.RoiInvestmentSection }))
+);
 import type {
   AgentBriefing,
   AgentConfigStatus,
@@ -66,6 +70,7 @@ import type {
   PearlPriceSnapshot,
   PerynMinerSnapshot,
   PriceAlertRule,
+  RoiPlannerConfig,
   ScanLogEntry,
   XNewsFeedResponse,
 } from './types/pearl';
@@ -73,6 +78,7 @@ import {
   computePollBackoffMs,
   DEFAULT_PEARL_REPOS,
   DEFAULT_PERYN_ADDRESS,
+  DEFAULT_ROI_PLANNER_CONFIG,
   evaluatePriceAlerts,
   formatApiErrorVi,
   formatUsd,
@@ -124,6 +130,7 @@ const STORAGE_SNAPSHOT_CACHE_KEY = 'pearl_pulse_live_snapshot_v1';
 const STORAGE_CHAT_HISTORY_KEY = 'pearl_pulse_chat_history_v1';
 const STORAGE_GEMINI_KEY = 'pearl_pulse_gemini_api_key_v1';
 const STORAGE_GEMINI_MODEL = 'pearl_pulse_gemini_model_v1';
+const STORAGE_ROI_PLANNER_KEY = 'pearl_pulse_roi_planner_v1';
 
 const DEFAULT_AGENT_CONFIG: AgentConfigStatus = {
   hasServerKey: false,
@@ -192,12 +199,12 @@ interface CachedLiveSnapshot {
 }
 
 const DEFAULT_RIG: MiningRigConfig = {
-  rigName: 'Dàn đào Peryn (PearlHash)',
-  dailyPrlYield: 7.2,
-  powerWatts: 450,
-  electricityCostVndPerKwh: 3100,
+  rigName: '4x 5070 Ti + 3x 5060 Ti (1,185 TH/s)',
+  dailyPrlYield: 11.05,
+  powerWatts: 1338,
+  electricityCostVndPerKwh: 3800,
   poolFeePercent: 2,
-  usdToVnd: 26460,
+  usdToVnd: 26500,
 };
 
 const DEFAULT_ALERTS: PriceAlertRule[] = [
@@ -226,6 +233,7 @@ const NAV_ITEMS: Array<{
   icon: typeof LayoutDashboard;
 }> = [
   { id: 'overview', label: 'Tổng quan', breadcrumb: 'Tổng quan', icon: LayoutDashboard },
+  { id: 'roi', label: 'Đầu tư & ROI 6T', breadcrumb: 'Bảng giá đầu tư ROI & Hòa vốn 6 tháng', icon: TrendingUp },
   { id: 'rental', label: 'Thuê AI 5070 Ti', breadcrumb: 'Đào Pearl vs Thuê AI (4x 5070 Ti)', icon: Server },
   { id: 'github', label: 'GitHub & FP8', breadcrumb: 'GitHub & Dự báo FP8', icon: GitBranch },
   { id: 'news', label: 'Tin tức X', breadcrumb: 'Tin tức X', icon: Newspaper },
@@ -276,6 +284,22 @@ export default function App() {
   const [rentalScenario, setRentalScenario] = useState<RentalScenarioConfig>(() =>
     loadFromStorage(STORAGE_RENTAL_SCENARIO_KEY, DEFAULT_RENTAL_SCENARIO)
   );
+  const [roiPlannerConfig, setRoiPlannerConfig] = useState<RoiPlannerConfig>(() => {
+    const saved = loadFromStorage<Partial<RoiPlannerConfig> | null>(STORAGE_ROI_PLANNER_KEY, null);
+    if (!saved || typeof saved !== 'object') return DEFAULT_ROI_PLANNER_CONFIG;
+    return {
+      ...DEFAULT_ROI_PLANNER_CONFIG,
+      ...saved,
+      gpus:
+        Array.isArray(saved.gpus) && saved.gpus.length > 0
+          ? saved.gpus
+          : DEFAULT_ROI_PLANNER_CONFIG.gpus,
+      months:
+        Array.isArray(saved.months) && saved.months.length === 6
+          ? saved.months
+          : DEFAULT_ROI_PLANNER_CONFIG.months,
+    };
+  });
 
   // Auto-update schedule state
   const [intervalSeconds, setIntervalSeconds] = useState<number>(180);
@@ -411,6 +435,14 @@ export default function App() {
       // Ignore
     }
   }, [rentalScenario]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_ROI_PLANNER_KEY, JSON.stringify(roiPlannerConfig));
+    } catch {
+      // Ignore
+    }
+  }, [roiPlannerConfig]);
 
   useEffect(() => {
     try {
@@ -1698,6 +1730,16 @@ export default function App() {
               </div>
             }
           >
+            {activeNav === 'roi' && (
+              <RoiInvestmentSection
+                price={price}
+                effectiveP2pRate={effectiveP2pRate}
+                peryn={peryn}
+                config={roiPlannerConfig}
+                onChangeConfig={setRoiPlannerConfig}
+              />
+            )}
+
             {activeNav === 'github' && (
               <GithubSection
                 github={github}
