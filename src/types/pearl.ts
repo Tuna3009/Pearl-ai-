@@ -1,4 +1,4 @@
-export type NavSection = 'overview' | 'rental' | 'github' | 'news' | 'agent' | 'calculator';
+export type NavSection = 'overview' | 'roi' | 'rental' | 'github' | 'news' | 'agent' | 'calculator';
 
 export interface GroundingSource {
   title: string;
@@ -380,6 +380,95 @@ export interface MiningVsRentalResult {
   leadOverSecondVndPerDay: number;
   verdictHeadlineVi: string;
   verdictDetailVi: string;
+}
+
+export interface RoiGpuItem {
+  id: string;
+  name: string;
+  qty: number;
+  hashTh: number;
+  watts: number;
+  priceMillionVnd: number;
+}
+
+export interface SixMonthScenarioEntry {
+  month: number;
+  networkPct: number;
+  customPriceUsd: number;
+  useLivePrice: boolean;
+}
+
+export type RoiCompoundingMode = 'daily' | 'monthly';
+export type RoiStopRule = '0' | '2' | '3' | '4' | '99';
+
+export interface RoiPlannerConfig {
+  initialCapitalMillionVnd: number;
+  electricityVndPerKwh: number;
+  systemWatts: number;
+  basePrlPerThDay: number;
+  usePerynLiveRate: boolean;
+  gpus: RoiGpuItem[];
+  compoundingMode: RoiCompoundingMode;
+  stopRule: RoiStopRule;
+  wifeM1M2MillionVnd: number;
+  wifeM3PlusMillionVnd: number;
+  reinvestCardPriceMillionVnd: number;
+  reinvestCardHashTh: number;
+  reinvestCardWatts: number;
+  extraRigCostMillionVnd: number;
+  extraRigSlots: number;
+  extraRigWatts: number;
+  months: SixMonthScenarioEntry[];
+}
+
+export interface SixMonthSimRow {
+  month: number;
+  networkPct: number;
+  effectivePriceUsd: number;
+  usedLivePrice: boolean;
+  pearlMined: number;
+  revenueVnd: number;
+  powerKwh: number;
+  powerCostVnd: number;
+  netProfitVnd: number;
+  wifeWithdrawnVnd: number;
+  cardsBought: number;
+  rigsBought: number;
+  buyEvents: string[];
+  endCardCount: number;
+  endHashTh: number;
+  endWatts: number;
+  cashReserveVnd: number;
+  cumulativeCashOutVnd: number;
+  cumulativeTotalValueVnd: number;
+  roiRecoveredPercent: number;
+}
+
+export interface SixMonthSimSummary {
+  rows: SixMonthSimRow[];
+  startCardCount: number;
+  startHashTh: number;
+  startWatts: number;
+  endCardCount: number;
+  addedCards: number;
+  addedRigs: number;
+  endHashTh: number;
+  endWatts: number;
+  totalWifeVnd: number;
+  endCashReserveVnd: number;
+  totalCashReceivedVnd: number;
+  addedHardwareValueVnd: number;
+  totalCreatedValueVnd: number;
+  initialCapitalVnd: number;
+  cashBreakEvenMonth: number | null;
+  totalValueBreakEvenMonth: number | null;
+  steadyMonthlyPowerKwh: number;
+  steadyMonthlyPowerVnd: number;
+  steadyMonthlyRevenueLiveVnd: number;
+  steadyMonthlyNetLiveVnd: number;
+  minPriceForWifeUsd: number;
+  elecBreakEvenPriceUsd: number;
+  estimatedMonthsToBreakEvenCash: number | null;
 }
 
 
