@@ -121,7 +121,7 @@ async function parseJsonSafe<T>(res: Response, fallbackError: string): Promise<T
 }
 
 const STORAGE_REPOS_KEY = 'pearl_pulse_repos_v2';
-const STORAGE_RIG_KEY = 'pearl_pulse_rig_v1';
+const STORAGE_RIG_KEY = 'pearl_pulse_rig_v2';
 const STORAGE_ALERTS_KEY = 'pearl_pulse_alerts_v1';
 const STORAGE_PERYN_ADDR_KEY = 'pearl_pulse_peryn_address_v1';
 const STORAGE_CUSTOM_P2P_KEY = 'pearl_pulse_custom_p2p_v1';
@@ -130,7 +130,7 @@ const STORAGE_SNAPSHOT_CACHE_KEY = 'pearl_pulse_live_snapshot_v1';
 const STORAGE_CHAT_HISTORY_KEY = 'pearl_pulse_chat_history_v1';
 const STORAGE_GEMINI_KEY = 'pearl_pulse_gemini_api_key_v1';
 const STORAGE_GEMINI_MODEL = 'pearl_pulse_gemini_model_v1';
-const STORAGE_ROI_PLANNER_KEY = 'pearl_pulse_roi_planner_v1';
+const STORAGE_ROI_PLANNER_KEY = 'pearl_pulse_roi_planner_v2';
 
 const DEFAULT_AGENT_CONFIG: AgentConfigStatus = {
   hasServerKey: false,
@@ -199,9 +199,9 @@ interface CachedLiveSnapshot {
 }
 
 const DEFAULT_RIG: MiningRigConfig = {
-  rigName: '4x 5070 Ti + 3x 5060 Ti (1,185 TH/s)',
-  dailyPrlYield: 11.05,
-  powerWatts: 1338,
+  rigName: '1x 5080 + 5x 5070 Ti + 3x 5060 Ti (1,680 TH/s)',
+  dailyPrlYield: 15.67,
+  powerWatts: 1808,
   electricityCostVndPerKwh: 3800,
   poolFeePercent: 2,
   usdToVnd: 26500,
