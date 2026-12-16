@@ -307,7 +307,7 @@ export function RoiInvestmentSection({
               className="inline-flex items-center gap-1.5 rounded-md border border-[#243957] bg-[#09111E] px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-sky-400/40 hover:text-slate-100"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              Reset chuẩn 1,185 TH/s
+              Reset chuẩn 1,680 TH/s
             </button>
           </div>
         </div>
