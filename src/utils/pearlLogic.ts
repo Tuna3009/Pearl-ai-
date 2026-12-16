@@ -1387,15 +1387,15 @@ export function createFp8SuperWaveEntries(): SixMonthScenarioEntry[] {
 }
 
 export const DEFAULT_ROI_PLANNER_CONFIG: RoiPlannerConfig = {
-  initialCapitalMillionVnd: 150,
+  initialCapitalMillionVnd: 238,
   electricityVndPerKwh: 3800,
-  systemWatts: 138,
+  systemWatts: 133,
   basePrlPerThDay: DEFAULT_ROI_BASE_PRL_PER_TH_DAY,
   usePerynLiveRate: false,
   gpus: [
-    { id: '5070ti', name: 'RTX 5070 Ti (16GB)', qty: 4, hashTh: 220.5, watts: 225, priceMillionVnd: 34 },
-    { id: '5060ti', name: 'RTX 5060 Ti (8GB)', qty: 3, hashTh: 101, watts: 100, priceMillionVnd: 15 },
-    { id: 'custom', name: 'Card mở rộng (tùy chọn)', qty: 0, hashTh: 240, watts: 220, priceMillionVnd: 42 },
+    { id: '5080', name: 'RTX 5080 (16GB)', qty: 1, hashTh: 265, watts: 250, priceMillionVnd: 40 },
+    { id: '5070ti', name: 'RTX 5070 Ti (16GB)', qty: 5, hashTh: 220, watts: 225, priceMillionVnd: 31.5 },
+    { id: '5060ti', name: 'RTX 5060 Ti (8GB)', qty: 3, hashTh: 105, watts: 100, priceMillionVnd: 13.5 },
   ],
   compoundingMode: 'daily',
   stopRule: '99',
