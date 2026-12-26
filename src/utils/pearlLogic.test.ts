@@ -467,18 +467,18 @@ test('computePollBackoffMs scales polling intervals smoothly on failures and cap
 });
 
 test('simulateSixMonthRoiPlan computes live-price 6-month break-even and FP8 rolling compounding accurately', () => {
-  // Live price mode (1680 TH/s, 1808W, $1.495, 26500 VND, 3800 VND/kWh, cash-only)
+  // Live price mode (1945 TH/s, 2058W, $1.495, 26500 VND, 3800 VND/kWh, cash-only)
   const liveCash = simulateSixMonthRoiPlan(
     { ...DEFAULT_ROI_PLANNER_CONFIG, stopRule: '0' },
     1.495,
     26500
   );
-  assert.equal(liveCash.startHashTh, 1680);
-  assert.equal(liveCash.startWatts, 1808);
+  assert.equal(liveCash.startHashTh, 1945);
+  assert.equal(liveCash.startWatts, 2058);
   assert.equal(liveCash.rows.length, 6);
   assert.equal(liveCash.addedCards, 0);
-  assert.ok(liveCash.rows[0].netProfitVnd > 13_600_000 && liveCash.rows[0].netProfitVnd < 13_750_000);
-  assert.ok(liveCash.elecBreakEvenPriceUsd > 0.38 && liveCash.elecBreakEvenPriceUsd < 0.42);
+  assert.ok(liveCash.rows[0].netProfitVnd > 15_850_000 && liveCash.rows[0].netProfitVnd < 16_000_000);
+  assert.ok(liveCash.elecBreakEvenPriceUsd > 0.37 && liveCash.elecBreakEvenPriceUsd < 0.41);
 
   // FP8 Scenario A unlimited daily rolling
   const fp8 = simulateSixMonthRoiPlan(
@@ -493,8 +493,8 @@ test('simulateSixMonthRoiPlan computes live-price 6-month break-even and FP8 rol
     1.495,
     26500
   );
-  assert.equal(fp8.endCardCount, 48);
-  assert.equal(fp8.addedCards, 39);
-  assert.equal(fp8.totalWifeVnd, 92_000_000);
-  assert.ok(fp8.minPriceForWifeUsd > 0.65 && fp8.minPriceForWifeUsd < 0.70);
+  assert.equal(fp8.endCardCount, 56);
+  assert.equal(fp8.addedCards, 46);
+  assert.equal(fp8.totalWifeVnd, 105_000_000);
+  assert.ok(fp8.minPriceForWifeUsd > 0.69 && fp8.minPriceForWifeUsd < 0.75);
 });

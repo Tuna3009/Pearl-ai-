@@ -1387,20 +1387,20 @@ export function createFp8SuperWaveEntries(): SixMonthScenarioEntry[] {
 }
 
 export const DEFAULT_ROI_PLANNER_CONFIG: RoiPlannerConfig = {
-  initialCapitalMillionVnd: 238,
+  initialCapitalMillionVnd: 280,
   electricityVndPerKwh: 3800,
   systemWatts: 133,
   basePrlPerThDay: DEFAULT_ROI_BASE_PRL_PER_TH_DAY,
   usePerynLiveRate: false,
   gpus: [
-    { id: '5080', name: 'RTX 5080 (16GB)', qty: 1, hashTh: 265, watts: 250, priceMillionVnd: 40 },
+    { id: '5080', name: 'RTX 5080 (16GB)', qty: 2, hashTh: 265, watts: 250, priceMillionVnd: 41 },
     { id: '5070ti', name: 'RTX 5070 Ti (16GB)', qty: 5, hashTh: 220, watts: 225, priceMillionVnd: 31.5 },
     { id: '5060ti', name: 'RTX 5060 Ti (8GB)', qty: 3, hashTh: 105, watts: 100, priceMillionVnd: 13.5 },
   ],
   compoundingMode: 'daily',
-  stopRule: '99',
-  wifeM1M2MillionVnd: 20,
-  wifeM3PlusMillionVnd: 13,
+  stopRule: '0',
+  wifeM1M2MillionVnd: 17.5,
+  wifeM3PlusMillionVnd: 17.5,
   reinvestCardPriceMillionVnd: 16,
   reinvestCardHashTh: 101,
   reinvestCardWatts: 95,
